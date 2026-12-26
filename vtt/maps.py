@@ -1,0 +1,237 @@
+from uuid import UUID, uuid4
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
+
+from .campaigns import campaign_view, require_membership
+from .dm import revision_check
+from .errors import VttError, invalid, not_found
+from .identity import validated_label
+from .map_images import Raster
+from .models import (
+    BattleMap, Campaign, Character, CharacterAccess, Encounter, MapImage, MapOperation, MapToken, Monster, Participant, Role, User,
+)
+from .play import boolean, integer, uuid_value
+
+FIELDS = {
+    "move": {"tokenId", "x", "y"},
+    "add_token": {"kind", "subjectId"},
+    "remove_token": {"tokenId"},
+    "settings": {"name", "cellWidth", "cellHeight", "originX", "originY", "gridVisible", "snap", "published"},
+}
+TOKEN_LIMIT = 100
+
+
+def map_summary(board: BattleMap) -> dict:
+    return {"id": str(board.id), "name": board.name, "published": board.published}
+
+
+def list_maps(db: Session, campaign_id: UUID, actor: User) -> dict:
+    membership = require_membership(db, campaign_id, actor.id)
+    statement = select(BattleMap).where(BattleMap.campaign_id == campaign_id)
+    if membership.role != Role.DM:
+        statement = statement.where(BattleMap.published.is_(True))
+    campaign = db.get(Campaign, campaign_id)
+    encounters = []
+    if membership.role == Role.DM:
+        encounters = [
+            {"id": str(encounter_id), "name": name} for encounter_id, name in db.execute(
+                select(Encounter.id, Encounter.name).where(Encounter.campaign_id == campaign_id)
+                .order_by(Encounter.name, Encounter.id),
+            )
+        ]
+    return {"campaign": campaign_view(campaign, membership.role),
+            "maps": [map_summary(board) for board in db.scalars(statement.order_by(BattleMap.name, BattleMap.id))],
+            "encounters": encounters}
+
+
+def access_map(db: Session, campaign_id: UUID, map_id: UUID, actor: User, *,
+               write: bool = False, lock_snapshot: bool = False) -> tuple[BattleMap, str]:
+    membership = require_membership(db, campaign_id, actor.id, lock=write)
+    statement = select(BattleMap).where(BattleMap.campaign_id == campaign_id, BattleMap.id == map_id)
+    if membership.role != Role.DM:
+        statement = statement.where(BattleMap.published.is_(True))
+    if write or lock_snapshot:
+        statement = statement.with_for_update(read=not write)
+    board = db.scalar(statement)
+    if board is None:
+        raise not_found()
+    return board, membership.role
+
+
+def map_view(db: Session, board: BattleMap, actor: User, role: str) -> dict:
+    grants = set(db.scalars(select(CharacterAccess.character_id).where(
+        CharacterAccess.campaign_id == board.campaign_id, CharacterAccess.user_id == actor.id,
+    ))) if role == Role.PLAYER else set()
+    return {
+        **map_summary(board), "width": board.width, "height": board.height, "revision": board.revision,
+        "role": role, "imagePath": f"/campaigns/{board.campaign_id}/maps/{board.id}/image",
+        "grid": {"cellWidth": board.cell_width, "cellHeight": board.cell_height, "originX": board.origin_x,
+                 "originY": board.origin_y, "visible": board.grid_visible, "snap": board.snap},
+        "tokens": [
+            {"id": str(token.id), "name": token.name, "x": token.x, "y": token.y, "revision": token.revision,
+             "kind": "character" if token.character_id else "monster",
+             "canMove": role == Role.DM or token.character_id in grants}
+            for token in db.scalars(select(MapToken).where(MapToken.map_id == board.id).order_by(MapToken.name, MapToken.id))
+        ],
+    }
+
+
+def read_map(db: Session, campaign_id: UUID, map_id: UUID, actor: User) -> dict:
+    board, role = access_map(db, campaign_id, map_id, actor, lock_snapshot=True)
+    return map_view(db, board, actor, role)
+
+
+def grid_coord(value: int, limit: int, cell: int, origin: int) -> int:
+    return max(0, min(limit - 1, origin + ((value - origin) // cell) * cell + cell // 2))
+
+
+def open_position(board: BattleMap, occupied: set[tuple[int, int]]) -> tuple[int, int]:
+    for y in range(board.cell_height // 2, max(board.height, board.cell_height), board.cell_height):
+        for x in range(board.cell_width // 2, max(board.width, board.cell_width), board.cell_width):
+            point = (grid_coord(x, board.width, board.cell_width, board.origin_x),
+                     grid_coord(y, board.height, board.cell_height, board.origin_y))
+            if point not in occupied:
+                return point
+    return min(board.width - 1, board.width // 2), min(board.height - 1, board.height // 2)
+
+
+def seed_encounter_tokens(db: Session, board: BattleMap) -> int:
+    if board.encounter_id is None:
+        return 0
+    participants = db.scalars(select(Participant).where(
+        Participant.campaign_id == board.campaign_id, Participant.encounter_id == board.encounter_id,
+    ).order_by(Participant.sequence).limit(TOKEN_LIMIT)).all()
+    occupied: set[tuple[int, int]] = set()
+    for participant in participants:
+        x, y = open_position(board, occupied)
+        occupied.add((x, y))
+        db.execute(insert(MapToken).values(
+            id=uuid4(), campaign_id=board.campaign_id, map_id=board.id, name=participant.label,
+            character_id=participant.character_id, monster_id=participant.monster_id, x=x, y=y,
+        ))
+    return len(participants)
+
+
+def create_board(db: Session, campaign_id: UUID, map_id: UUID, name: str, raster: Raster, *,
+                 cell_width: int, cell_height: int, encounter_id: UUID | None = None,
+                 legacy_ordinal: int | None = None, actor_id: UUID | None = None) -> tuple[BattleMap, int]:
+    board = db.scalar(insert(BattleMap).values(
+        id=map_id, campaign_id=campaign_id, encounter_id=encounter_id, name=name, width=raster.width,
+        height=raster.height, cell_width=cell_width, cell_height=cell_height, legacy_ordinal=legacy_ordinal,
+        created_by=actor_id,
+    ).on_conflict_do_nothing(index_elements=[BattleMap.id]).returning(BattleMap))
+    if board is None:
+        existing = db.scalar(select(BattleMap).where(BattleMap.id == map_id, BattleMap.campaign_id == campaign_id))
+        image = db.get(MapImage, map_id) if existing else None
+        if (existing and existing.created_by == actor_id and existing.name == name
+                and existing.encounter_id == encounter_id and image and image.data == raster.data):
+            return existing, 0
+        raise VttError(409, "operation_conflict", "Diese Kartenanlage wurde bereits verarbeitet.")
+    db.execute(insert(MapImage).values(map_id=map_id, data=raster.data))
+    return board, seed_encounter_tokens(db, board)
+
+
+def upload_board(db: Session, campaign_id: UUID, actor: User, map_id: UUID, name, raster: Raster,
+                 encounter_id: UUID | None) -> dict:
+    require_membership(db, campaign_id, actor.id, dm=True, lock=True)
+    if encounter_id is not None and db.scalar(select(Encounter.id).where(
+        Encounter.id == encounter_id, Encounter.campaign_id == campaign_id,
+    )) is None:
+        raise not_found()
+    title = validated_label(name, "Der Kartenname", 120)
+    board, _ = create_board(db, campaign_id, map_id, title, raster, cell_width=40, cell_height=40,
+                            encounter_id=encounter_id, actor_id=actor.id)
+    return map_summary(board)
+
+
+def move_token(db: Session, board: BattleMap, actor: User, role: str, data: dict, expected: int) -> bool:
+    token = get_token(db, board, data["tokenId"])
+    if role != Role.DM:
+        if role != Role.PLAYER or token.character_id is None or db.get(
+            CharacterAccess, (board.campaign_id, token.character_id, actor.id), with_for_update={"read": True},
+        ) is None:
+            raise VttError(403, "forbidden", "Du kannst diesen Token nicht bewegen.")
+    revision_check(token, expected)
+    x = integer(data["x"], 0, board.width - 1, "X")
+    y = integer(data["y"], 0, board.height - 1, "Y")
+    if board.snap:
+        x = grid_coord(x, board.width, board.cell_width, board.origin_x)
+        y = grid_coord(y, board.height, board.cell_height, board.origin_y)
+    if (x, y) == (token.x, token.y):
+        return False
+    token.x, token.y = x, y
+    token.revision += 1
+    return True
+
+
+def get_token(db: Session, board: BattleMap, token_id) -> MapToken:
+    token = db.scalar(select(MapToken).where(MapToken.id == uuid_value(token_id), MapToken.map_id == board.id))
+    if token is None:
+        raise not_found()
+    return token
+
+
+def add_token(db: Session, board: BattleMap, kind, value) -> None:
+    subject_id = uuid_value(value)
+    if kind == "character":
+        model = Character
+    elif kind == "monster":
+        model = Monster
+    else:
+        raise invalid("Wähle einen Charakter oder ein Monster.")
+    name = db.scalar(select(model.name).where(model.id == subject_id, model.campaign_id == board.campaign_id))
+    if name is None:
+        raise not_found()
+    positions = db.execute(select(MapToken.x, MapToken.y).where(MapToken.map_id == board.id)).tuples().all()
+    if len(positions) >= TOKEN_LIMIT:
+        raise invalid("Auf eine Karte passen höchstens 100 Tokens.")
+    x, y = open_position(board, set(positions))
+    db.add(MapToken(map_id=board.id, campaign_id=board.campaign_id, name=name, x=x, y=y,
+                    character_id=subject_id if kind == "character" else None,
+                    monster_id=subject_id if kind == "monster" else None))
+
+
+def edit_settings(board: BattleMap, data: dict) -> None:
+    board.name = validated_label(data["name"], "Der Kartenname", 120)
+    board.cell_width = integer(data["cellWidth"], 4, 512, "Rasterbreite")
+    board.cell_height = integer(data["cellHeight"], 4, 512, "Rasterhöhe")
+    board.origin_x = integer(data["originX"], 0, board.cell_width - 1, "Rasterursprung X")
+    board.origin_y = integer(data["originY"], 0, board.cell_height - 1, "Rasterursprung Y")
+    board.grid_visible, board.snap, board.published = (
+        boolean(data["gridVisible"]), boolean(data["snap"]), boolean(data["published"]),
+    )
+
+
+def command(db: Session, campaign_id: UUID, map_id: UUID, actor: User, operation_id: UUID,
+            expected: int, action, payload) -> tuple[dict, bool, bool]:
+    if not isinstance(action, str) or action not in FIELDS or not isinstance(payload, dict) or set(payload) != FIELDS[action]:
+        raise invalid("Unbekannte Kartenaktion oder ungültige Felder.")
+    board, role = access_map(db, campaign_id, map_id, actor, write=True)
+    if role == Role.SPECTATOR or (role != Role.DM and action != "move"):
+        raise VttError(403, "forbidden", "Diese Kartenaktion ist der Spielleitung vorbehalten.")
+    inputs = {"action": action, "payload": payload, "revision": expected}
+    previous = db.get(MapOperation, (map_id, actor.id, operation_id))
+    if previous:
+        if previous.inputs != inputs:
+            raise VttError(409, "operation_conflict", "Diese Kartenaktion wurde bereits mit anderen Werten ausgeführt.")
+        return map_view(db, board, actor, role), False, False
+    was_published = board.published
+    changed = True
+    if action == "move":
+        changed = move_token(db, board, actor, role, payload, expected)
+    else:
+        revision_check(board, expected)
+        match action:
+            case "settings":
+                edit_settings(board, payload)
+            case "add_token":
+                add_token(db, board, payload["kind"], payload["subjectId"])
+            case "remove_token":
+                db.delete(get_token(db, board, payload["tokenId"]))
+    if changed:
+        board.revision += 1
+    db.add(MapOperation(map_id=map_id, actor_id=actor.id, operation_id=operation_id, inputs=inputs))
+    db.flush()
+    return map_view(db, board, actor, role), changed, was_published or board.published

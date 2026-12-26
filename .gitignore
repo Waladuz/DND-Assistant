@@ -1,0 +1,12 @@
+/venv/
+/.venv-vtt/
+/.vtt-local/
+/assets.db_backup
+/.env
+/.env.*
+__pycache__/
+*.py[cod]
+/web/node_modules/
+/web/dist/
+/web/playwright-report/
+/web/test-results/

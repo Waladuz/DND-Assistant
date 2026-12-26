@@ -1,0 +1,94 @@
+import { randomBytes } from "node:crypto";
+import { expect, test } from "@playwright/test";
+
+test("shared map synchronizes authorized drag-and-drop over WebSocket", async ({ browser, page }) => {
+  const run = process.env.VTT_E2E_RUN;
+  const password = process.env.VTT_E2E_PASSWORD;
+  if (!run || !password) throw new Error("Seed the synthetic browser database before running Playwright.");
+  await page.goto("/");
+  await page.getByLabel("Benutzername").fill(`dm-${run}`);
+  await page.getByLabel("Passwort").fill(password);
+  await page.getByRole("button", { name: "Anmelden", exact: true }).click();
+  await page.getByRole("link", { name: new RegExp(`Nebelpfad ${run}`) }).click();
+  await page.getByRole("link", { name: "Kampagne verwalten" }).click();
+  await page.getByRole("button", { name: "Einladung erstellen" }).click();
+  const invitation = page.getByLabel("Einladungslink");
+  await expect(invitation).toBeVisible();
+  const playerContext = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+  try {
+    const player = await playerContext.newPage();
+    await player.goto(await invitation.inputValue());
+    await player.getByLabel("Anzeigename").fill("Karten-Testspieler");
+    await player.getByLabel("Benutzername").fill(`map-${randomBytes(6).toString("hex")}`);
+    await player.getByLabel("Passwort").fill(randomBytes(24).toString("hex"));
+    await player.getByRole("button", { name: "Einladung annehmen" }).click();
+    await expect(player.getByText("Die Spielleitung hat dir noch keinen Charakter freigegeben.")).toBeVisible();
+    await page.getByRole("button", { name: "Aktualisieren" }).click();
+    const grant = page.getByRole("group", { name: /Karten-Testspieler/ }).getByRole("checkbox", { name: "Ilyra Mooswacht" });
+    await grant.click();
+    await expect(grant).toBeChecked();
+    await page.getByRole("link", { name: "Zur Kampagne" }).click();
+    await page.getByRole("link", { name: "Battle Maps", exact: true }).click();
+    await page.getByRole("button", { name: "Karte anlegen", exact: true }).click();
+    await page.getByLabel("Kartenname").fill("Kartenprobe");
+    const png = await page.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 320;
+      canvas.height = 240;
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = "#39443a";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL("image/png").split(",")[1]!;
+    });
+    await page.getByLabel("Kartenbild").setInputFiles({ name: "probe.png", mimeType: "image/png", buffer: Buffer.from(png, "base64") });
+    await page.getByRole("button", { name: "Karte hochladen" }).click();
+    await expect(page.getByRole("heading", { name: "Kartenprobe" })).toBeVisible();
+    await expect(page.getByText("Live verbunden", { exact: true })).toBeVisible();
+    await page.getByRole("combobox", { name: "Charakter", exact: true }).selectOption({ label: "Ilyra Mooswacht" });
+    await page.getByRole("button", { name: "Token platzieren" }).click();
+    await page.getByLabel("Token auswählen").selectOption({ label: "Ilyra Mooswacht" });
+    await expect(page.getByLabel("Position X", { exact: true })).toHaveValue("20");
+    await page.getByRole("combobox", { name: "Typ", exact: true }).selectOption("monster");
+    await page.getByRole("combobox", { name: "Monster", exact: true }).selectOption({ label: "Moorläufer" });
+    await page.getByRole("button", { name: "Token platzieren" }).click();
+    const picker = page.getByLabel("Token auswählen");
+    await expect(picker.locator("option")).toHaveCount(3);
+
+    await player.reload();
+    await player.getByRole("link", { name: /Ilyra Mooswacht/ }).click();
+    await expect(player.getByRole("heading", { name: "Ilyra Mooswacht", exact: true })).toBeVisible();
+    await player.getByRole("link", { name: "Battle Maps", exact: true }).click();
+    await expect(player.getByText("Die Spielleitung hat noch keine Battle Map freigegeben.")).toBeVisible();
+    await page.getByRole("button", { name: "Karte freigeben" }).click();
+    await expect(page.getByRole("button", { name: "Freigabe aufheben" })).toBeVisible();
+    await player.getByRole("button", { name: "Aktualisieren", exact: true }).click();
+    await player.getByRole("link", { name: "Kartenprobe", exact: true }).click();
+    await expect(player.getByText("Live verbunden", { exact: true })).toBeVisible();
+
+    await player.getByLabel("Token auswählen").selectOption({ label: "Moorläufer" });
+    await expect(player.getByRole("button", { name: "Token bewegen" })).toHaveCount(0);
+    await player.getByLabel("Token auswählen").selectOption({ label: "Ilyra Mooswacht" });
+    await expect(player.getByRole("button", { name: "Token bewegen" })).toBeVisible();
+    const canvas = player.getByRole("img", { name: "Interaktive Karte Kartenprobe" });
+    await expect(canvas).toBeVisible();
+    await player.getByRole("button", { name: "Ganze Karte anzeigen" }).click();
+    const box = (await canvas.boundingBox())!;
+    const scale = Math.min((box.width - 32) / 320, (box.height - 32) / 240);
+    const left = box.x + (box.width - 320 * scale) / 2;
+    const top = box.y + (box.height - 240 * scale) / 2;
+    await player.mouse.move(left + 20 * scale, top + 20 * scale);
+    await player.mouse.down();
+    await player.mouse.move(left + 100 * scale, top + 100 * scale, { steps: 8 });
+    await player.mouse.up();
+    await expect(page.getByLabel("Position X", { exact: true })).toHaveValue("100");
+    await expect(page.getByLabel("Position Y", { exact: true })).toHaveValue("100");
+
+    await player.reload();
+    await expect(player.getByText("Live verbunden", { exact: true })).toBeVisible();
+    await player.getByLabel("Token auswählen").selectOption({ label: "Ilyra Mooswacht" });
+    await expect(player.getByLabel("Position X", { exact: true })).toHaveValue("100");
+    await page.getByRole("button", { name: "Freigabe aufheben" }).click();
+    await expect(player.getByRole("alert")).toContainText("nicht verfügbar");
+    await expect(canvas).toHaveCount(0);
+  } finally { await playerContext.close(); }
+});
