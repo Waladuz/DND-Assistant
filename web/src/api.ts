@@ -142,6 +142,7 @@ export interface BattleToken {
   y: number;
   revision: number;
   kind: "character" | "monster";
+  portraitPath: string | null;
   canMove: boolean;
 }
 

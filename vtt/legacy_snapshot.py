@@ -50,6 +50,21 @@ def pg_text(value: str) -> bool:
     return "\0" not in value and not any("\ud800" <= char <= "\udfff" for char in value)
 
 
+def legacy_media_path(root: Path, folder: str, reference, extension: str) -> Path | None:
+    if not isinstance(reference, str) or not pg_text(reference) or not reference.strip() or any(
+        separator in reference for separator in ("/", "\\", ":")
+    ):
+        return None
+    try:
+        directory = (root / folder).resolve()
+        path = (directory / (reference + extension)).resolve()
+        if directory.is_relative_to(root) and path.is_relative_to(directory) and path.is_file():
+            return path
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
 def encode_cell(value):
     if isinstance(value, bytes):
         return {"encoding": "base64-blob", "value": base64.b64encode(value).decode("ascii")}

@@ -8,18 +8,21 @@ import { Alert } from "./ui";
 type Point = { x: number; y: number };
 type MoveToken = (token: BattleToken, point: Point) => Promise<boolean>;
 type Drag = { pointer: number; start: Point; offset: Point; token?: BattleToken };
+type Portrait = { texture?: Texture };
 
 class MapViewport {
   private readonly world = new Container();
   private readonly grid = new Graphics();
   private readonly tokens = new Container();
   private readonly markers = new Map<string, Container>();
+  private readonly portraits = new Map<string, Portrait>();
   private readonly events = new AbortController();
   private readonly observer: ResizeObserver;
   private drag?: Drag;
   private autoFit = true;
   private disposed = false;
   private selected?: string;
+  private portraitRefresh?: number;
 
   constructor(
     private readonly app: Application, host: HTMLDivElement, texture: Texture,
@@ -86,18 +89,16 @@ class MapViewport {
     }
     const dragged = this.drag?.token;
     const preview = dragged ? this.markers.get(dragged.id)?.position.clone() : undefined;
-    this.tokens.removeChildren().forEach((item) => item.destroy({ children: true }));
-    this.markers.clear();
-    const radius = this.radius();
+    this.clearMarkers();
+    const activePaths = new Set(scene.tokens.map((token) => token.portraitPath));
+    for (const [path, portrait] of this.portraits) {
+      if (!activePaths.has(path)) {
+        this.portraits.delete(path);
+        portrait.texture?.destroy(true);
+      }
+    }
     for (const token of scene.tokens) {
-      const marker = new Container();
-      const fill = token.kind === "monster" ? 0x713a2e : 0x263e39;
-      marker.addChild(new Graphics().circle(0, 0, radius).fill(fill)
-        .stroke({ width: Math.max(1, radius * .16), color: selected === token.id ? 0xffffff : 0xe6cda1 }));
-      const initials = token.name.split(/\s+/).slice(0, 2).map((part) => Array.from(part)[0] ?? "").join("").toUpperCase();
-      const text = new Text({ text: initials, style: { fill: 0xfff4dd, fontSize: Math.max(4, radius * .91), fontWeight: "bold" } });
-      text.anchor.set(.5);
-      marker.addChild(text);
+      const marker = this.tokenMarker(token);
       marker.position.set(token.x, token.y);
       if (dragged?.id === token.id && preview) marker.position.copyFrom(preview);
       this.tokens.addChild(marker);
@@ -105,8 +106,52 @@ class MapViewport {
     }
   }
 
-  private radius() {
-    return Math.max(3, Math.min(this.scene.grid.cellWidth, this.scene.grid.cellHeight) * .38);
+  private markerRadius(portrait: boolean) {
+    return Math.max(3, Math.min(this.scene.grid.cellWidth, this.scene.grid.cellHeight) * (portrait ? .43 : .38));
+  }
+
+  private tokenMarker(token: BattleToken) {
+    const marker = new Container();
+    const texture = token.portraitPath ? this.loadPortrait(token.portraitPath) : undefined;
+    const radius = this.markerRadius(Boolean(texture));
+    const fill = token.kind === "monster" ? 0x713a2e : 0x263e39;
+    const outline = { width: Math.max(1, radius * .11), color: this.selected === token.id ? 0xffffff : 0xe6cda1 };
+    if (texture) {
+      const size = radius * 2;
+      const sprite = new Sprite(texture);
+      sprite.anchor.set(.5);
+      sprite.width = sprite.height = size;
+      marker.addChild(new Graphics().rect(-radius, -radius, size, size).fill(fill), sprite,
+        new Graphics().rect(-radius, -radius, size, size).stroke(outline));
+      return marker;
+    }
+    const initials = token.name.split(/\s+/).slice(0, 2).map((part) => Array.from(part)[0] ?? "").join("").toUpperCase();
+    const text = new Text({ text: initials, style: { fill: 0xfff4dd, fontSize: Math.max(4, radius * .91), fontWeight: "bold" } });
+    text.anchor.set(.5);
+    marker.addChild(new Graphics().circle(0, 0, radius).fill(fill).stroke(outline), text);
+    return marker;
+  }
+
+  private loadPortrait(path: string) {
+    const cached = this.portraits.get(path);
+    if (cached) return cached.texture;
+    const portrait: Portrait = {};
+    this.portraits.set(path, portrait);
+    const image = new Image();
+    image.src = `/api/v1${path}`;
+    void image.decode().then(() => {
+      if (this.portraits.get(path) !== portrait) return;
+      portrait.texture = Texture.from(image, true);
+      this.portraitRefresh ??= requestAnimationFrame(() => {
+        this.portraitRefresh = undefined;
+        this.sync(this.scene);
+      });
+    }).catch(() => undefined);
+  }
+
+  private clearMarkers() {
+    this.tokens.removeChildren().forEach((item) => item.destroy({ children: true }));
+    this.markers.clear();
   }
 
   private screenPoint(event: MouseEvent): Point {
@@ -128,8 +173,13 @@ class MapViewport {
     if (event.button !== 0 || this.drag) return;
     const start = this.screenPoint(event);
     const world = this.toWorld(start);
-    const token = [...this.scene.tokens].reverse().find((item) =>
-      Math.hypot(item.x - world.x, item.y - world.y) <= this.radius());
+    const token = [...this.scene.tokens].reverse().find((item) => {
+      const x = item.x - world.x;
+      const y = item.y - world.y;
+      const hasPortrait = Boolean(item.portraitPath && this.portraits.get(item.portraitPath)?.texture);
+      const distance = hasPortrait ? Math.max(Math.abs(x), Math.abs(y)) : Math.hypot(x, y);
+      return distance <= this.markerRadius(hasPortrait);
+    });
     if (token) this.selectToken(token.id);
     this.drag = token?.canMove
       ? { pointer: event.pointerId, start, token, offset: { x: token.x - world.x, y: token.y - world.y } }
@@ -189,6 +239,10 @@ class MapViewport {
     this.disposed = true;
     this.events.abort();
     this.observer.disconnect();
+    if (this.portraitRefresh !== undefined) cancelAnimationFrame(this.portraitRefresh);
+    this.clearMarkers();
+    for (const portrait of this.portraits.values()) portrait.texture?.destroy(true);
+    this.portraits.clear();
     this.app.destroy({ removeView: true }, { children: true, texture: true, textureSource: true });
   }
 }

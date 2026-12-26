@@ -1,6 +1,6 @@
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -11,6 +11,7 @@ from .identity import validated_label
 from .map_images import Raster
 from .models import (
     BattleMap, Campaign, Character, CharacterAccess, Encounter, MapImage, MapOperation, MapToken, Monster, Participant, Role, User,
+    TokenPortrait,
 )
 from .play import boolean, integer, uuid_value
 
@@ -21,6 +22,10 @@ FIELDS = {
     "settings": {"name", "cellWidth", "cellHeight", "originX", "originY", "gridVisible", "snap", "published"},
 }
 TOKEN_LIMIT = 100
+TOKEN_PORTRAIT_MATCH = and_(
+    TokenPortrait.campaign_id == MapToken.campaign_id,
+    or_(TokenPortrait.character_id == MapToken.character_id, TokenPortrait.monster_id == MapToken.monster_id),
+)
 
 
 def map_summary(board: BattleMap) -> dict:
@@ -46,9 +51,18 @@ def list_maps(db: Session, campaign_id: UUID, actor: User) -> dict:
             "encounters": encounters}
 
 
+def lock_map_campaign(db: Session, campaign_id: UUID, *, change_portraits: bool = False) -> None:
+    # Placements share this lock. Portrait updates hold it exclusively while updating all affected maps.
+    db.execute(select(Campaign.id).where(Campaign.id == campaign_id).with_for_update(
+        read=not change_portraits, key_share=change_portraits,
+    ))
+
+
 def access_map(db: Session, campaign_id: UUID, map_id: UUID, actor: User, *,
                write: bool = False, lock_snapshot: bool = False) -> tuple[BattleMap, str]:
     membership = require_membership(db, campaign_id, actor.id, lock=write)
+    if write:
+        lock_map_campaign(db, campaign_id)
     statement = select(BattleMap).where(BattleMap.campaign_id == campaign_id, BattleMap.id == map_id)
     if membership.role != Role.DM:
         statement = statement.where(BattleMap.published.is_(True))
@@ -64,16 +78,21 @@ def map_view(db: Session, board: BattleMap, actor: User, role: str) -> dict:
     grants = set(db.scalars(select(CharacterAccess.character_id).where(
         CharacterAccess.campaign_id == board.campaign_id, CharacterAccess.user_id == actor.id,
     ))) if role == Role.PLAYER else set()
+    path = f"/campaigns/{board.campaign_id}/maps/{board.id}"
+    tokens = db.execute(select(MapToken, TokenPortrait.id, TokenPortrait.revision)
+                        .outerjoin(TokenPortrait, TOKEN_PORTRAIT_MATCH).where(MapToken.map_id == board.id)
+                        .order_by(MapToken.name, MapToken.id))
     return {
         **map_summary(board), "width": board.width, "height": board.height, "revision": board.revision,
-        "role": role, "imagePath": f"/campaigns/{board.campaign_id}/maps/{board.id}/image",
+        "role": role, "imagePath": f"{path}/image",
         "grid": {"cellWidth": board.cell_width, "cellHeight": board.cell_height, "originX": board.origin_x,
                  "originY": board.origin_y, "visible": board.grid_visible, "snap": board.snap},
         "tokens": [
             {"id": str(token.id), "name": token.name, "x": token.x, "y": token.y, "revision": token.revision,
              "kind": "character" if token.character_id else "monster",
+             "portraitPath": f"{path}/portraits/{portrait_id}/{revision}" if portrait_id else None,
              "canMove": role == Role.DM or token.character_id in grants}
-            for token in db.scalars(select(MapToken).where(MapToken.map_id == board.id).order_by(MapToken.name, MapToken.id))
+            for token, portrait_id, revision in tokens
         ],
     }
 
@@ -81,6 +100,48 @@ def map_view(db: Session, board: BattleMap, actor: User, role: str) -> dict:
 def read_map(db: Session, campaign_id: UUID, map_id: UUID, actor: User) -> dict:
     board, role = access_map(db, campaign_id, map_id, actor, lock_snapshot=True)
     return map_view(db, board, actor, role)
+
+
+def read_token_portrait(db: Session, campaign_id: UUID, map_id: UUID, actor: User,
+                        portrait_id: UUID, revision: int) -> bytes:
+    board, _ = access_map(db, campaign_id, map_id, actor, lock_snapshot=True)
+    data = db.scalar(select(TokenPortrait.data).join_from(TokenPortrait, MapToken, TOKEN_PORTRAIT_MATCH).where(
+        MapToken.map_id == board.id, TokenPortrait.id == portrait_id, TokenPortrait.revision == revision,
+    ).limit(1))
+    if data is None:
+        raise not_found()
+    return data
+
+
+def bump_map_revisions_for_portraits(db: Session, campaign_id: UUID, portrait_ids: list[UUID]) -> list[tuple[UUID, bool]]:
+    map_ids = select(MapToken.map_id).join(TokenPortrait, TOKEN_PORTRAIT_MATCH).where(TokenPortrait.id.in_(portrait_ids))
+    return list(db.execute(update(BattleMap).where(
+        BattleMap.campaign_id == campaign_id, BattleMap.id.in_(map_ids),
+    ).values(revision=BattleMap.revision + 1).returning(BattleMap.id, BattleMap.published)).tuples())
+
+
+def save_token_portrait(db: Session, campaign_id: UUID, map_id: UUID, actor: User, token_id: UUID,
+                        raster: Raster) -> tuple[dict, list[tuple[UUID, bool]]]:
+    require_membership(db, campaign_id, actor.id, dm=True, lock=True)
+    lock_map_campaign(db, campaign_id, change_portraits=True)
+    board, role = access_map(db, campaign_id, map_id, actor, write=True)
+    token = get_token(db, board, token_id)
+    subject = TokenPortrait.character_id if token.character_id is not None else TokenPortrait.monster_id
+    portrait = db.scalar(select(TokenPortrait).where(
+        TokenPortrait.campaign_id == campaign_id, subject == (token.character_id or token.monster_id),
+    ))
+    if portrait is None:
+        portrait = TokenPortrait(campaign_id=campaign_id, character_id=token.character_id,
+                                 monster_id=token.monster_id, data=raster.data)
+        db.add(portrait)
+    elif portrait.data == raster.data:
+        return map_view(db, board, actor, role), []
+    else:
+        portrait.data = raster.data
+        portrait.revision += 1
+    db.flush()
+    affected = bump_map_revisions_for_portraits(db, campaign_id, [portrait.id])
+    return map_view(db, board, actor, role), affected
 
 
 def grid_coord(value: int, limit: int, cell: int, origin: int) -> int:
@@ -136,6 +197,7 @@ def create_board(db: Session, campaign_id: UUID, map_id: UUID, name: str, raster
 def upload_board(db: Session, campaign_id: UUID, actor: User, map_id: UUID, name, raster: Raster,
                  encounter_id: UUID | None) -> dict:
     require_membership(db, campaign_id, actor.id, dm=True, lock=True)
+    lock_map_campaign(db, campaign_id)
     if encounter_id is not None and db.scalar(select(Encounter.id).where(
         Encounter.id == encounter_id, Encounter.campaign_id == campaign_id,
     )) is None:
@@ -147,7 +209,7 @@ def upload_board(db: Session, campaign_id: UUID, actor: User, map_id: UUID, name
 
 
 def move_token(db: Session, board: BattleMap, actor: User, role: str, data: dict, expected: int) -> bool:
-    token = get_token(db, board, data["tokenId"])
+    token = get_token(db, board, uuid_value(data["tokenId"]))
     if role != Role.DM:
         if role != Role.PLAYER or token.character_id is None or db.get(
             CharacterAccess, (board.campaign_id, token.character_id, actor.id), with_for_update={"read": True},
@@ -166,8 +228,8 @@ def move_token(db: Session, board: BattleMap, actor: User, role: str, data: dict
     return True
 
 
-def get_token(db: Session, board: BattleMap, token_id) -> MapToken:
-    token = db.scalar(select(MapToken).where(MapToken.id == uuid_value(token_id), MapToken.map_id == board.id))
+def get_token(db: Session, board: BattleMap, token_id: UUID) -> MapToken:
+    token = db.scalar(select(MapToken).where(MapToken.id == token_id, MapToken.map_id == board.id))
     if token is None:
         raise not_found()
     return token
@@ -229,7 +291,7 @@ def command(db: Session, campaign_id: UUID, map_id: UUID, actor: User, operation
             case "add_token":
                 add_token(db, board, payload["kind"], payload["subjectId"])
             case "remove_token":
-                db.delete(get_token(db, board, payload["tokenId"]))
+                db.delete(get_token(db, board, uuid_value(payload["tokenId"])))
     if changed:
         board.revision += 1
     db.add(MapOperation(map_id=map_id, actor_id=actor.id, operation_id=operation_id, inputs=inputs))

@@ -173,25 +173,22 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
     return () => { stream.disconnect(); };
   }, [campaignId, id, session.csrfToken]);
 
-  async function run(action: string, payload: object, revision = scene?.revision ?? 0) {
-    if (!scene || sending.current) return false;
-    const key = JSON.stringify([action, payload, revision]);
-    if (retry.current?.key !== key) retry.current = { key, id: crypto.randomUUID() };
+  async function updateMap(resource: string, method: "POST" | "PUT", body: object) {
+    if (sending.current) return false;
     sending.current = true;
     setBusy(true);
     setFailure("");
     try {
-      const fresh = await api<BattleMapView>(`${path}/commands`, {
-        method: "POST", csrf: session.csrfToken,
-        body: { operationId: retry.current.id, expectedRevision: revision, action, payload },
+      const fresh = await api<BattleMapView>(`${path}/${resource}`, {
+        method, csrf: session.csrfToken, body,
       });
       setData((current) => newest(current, fresh));
-      retry.current = undefined;
+      if (method === "POST") retry.current = undefined;
       return true;
     } catch (problem) {
       setFailure(errorMessage(problem));
       if (problem instanceof ApiError) {
-        retry.current = undefined;
+        if (method === "POST") retry.current = undefined;
         reload();
       }
       return false;
@@ -201,8 +198,21 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
     }
   }
 
+  async function run(action: string, payload: object, revision = scene?.revision ?? 0) {
+    if (!scene || sending.current) return false;
+    const key = JSON.stringify([action, payload, revision]);
+    if (retry.current?.key !== key) retry.current = { key, id: crypto.randomUUID() };
+    return updateMap("commands", "POST", { operationId: retry.current.id, expectedRevision: revision, action, payload });
+  }
+
   function move(token: BattleToken, point: { x: number; y: number }) {
     return run("move", { tokenId: token.id, ...point }, token.revision);
+  }
+
+  async function uploadPortrait(event: FormEvent<HTMLFormElement>, token: BattleToken) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    if (await updateMap(`tokens/${token.id}/portrait`, "PUT", new FormData(form))) form.reset();
   }
 
   const tokens = scene?.tokens ?? [];
@@ -243,8 +253,15 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
               </div>
               <button className="button secondary" disabled={busy}>Token bewegen</button>
             </form>}
-            {token && scene.role === "DM" && <button type="button" className="text-button" disabled={busy}
-              onClick={() => void run("remove_token", { tokenId: token.id })}>Token entfernen</button>}
+            {token && scene.role === "DM" && <>
+              <form className="form-stack map-token-form" key={token.id} onSubmit={(event) => void uploadPortrait(event, token)}>
+                <label>Tokenbild<input name="image" type="file" accept="image/png,image/jpeg,image/webp" required
+                  aria-describedby="token-portrait-hint" /><small id="token-portrait-hint">PNG, JPEG oder WebP bis 12 MB. Das Bild gilt für diese Figur auf allen Karten.</small></label>
+                <button className="button secondary" disabled={busy}>{token.portraitPath ? "Bild ersetzen" : "Bild speichern"}</button>
+              </form>
+              <button type="button" className="text-button" disabled={busy}
+                onClick={() => void run("remove_token", { tokenId: token.id })}>Token entfernen</button>
+            </>}
           </section>
           {scene.role === "DM" && <><TokenPicker campaignId={campaignId} run={run} busy={busy} />
             <MapSettings scene={scene} run={run} busy={busy} /></>}

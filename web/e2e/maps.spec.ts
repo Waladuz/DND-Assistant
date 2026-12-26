@@ -5,6 +5,18 @@ test("shared map synchronizes authorized drag-and-drop over WebSocket", async ({
   const run = process.env.VTT_E2E_RUN;
   const password = process.env.VTT_E2E_PASSWORD;
   if (!run || !password) throw new Error("Seed the synthetic browser database before running Playwright.");
+  async function image(color: string, width: number, height: number) {
+    const png = await page.evaluate(({ color, width, height }) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, width, height);
+      return canvas.toDataURL("image/png").split(",")[1]!;
+    }, { color, width, height });
+    return { name: "probe.png", mimeType: "image/png", buffer: Buffer.from(png, "base64") };
+  }
   await page.goto("/");
   await page.getByLabel("Benutzername").fill(`dm-${run}`);
   await page.getByLabel("Passwort").fill(password);
@@ -31,16 +43,7 @@ test("shared map synchronizes authorized drag-and-drop over WebSocket", async ({
     await page.getByRole("link", { name: "Battle Maps", exact: true }).click();
     await page.getByRole("button", { name: "Karte anlegen", exact: true }).click();
     await page.getByLabel("Kartenname").fill("Kartenprobe");
-    const png = await page.evaluate(() => {
-      const canvas = document.createElement("canvas");
-      canvas.width = 320;
-      canvas.height = 240;
-      const ctx = canvas.getContext("2d")!;
-      ctx.fillStyle = "#39443a";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      return canvas.toDataURL("image/png").split(",")[1]!;
-    });
-    await page.getByLabel("Kartenbild").setInputFiles({ name: "probe.png", mimeType: "image/png", buffer: Buffer.from(png, "base64") });
+    await page.getByLabel("Kartenbild").setInputFiles(await image("#39443a", 320, 240));
     await page.getByRole("button", { name: "Karte hochladen" }).click();
     await expect(page.getByRole("heading", { name: "Kartenprobe" })).toBeVisible();
     await expect(page.getByText("Live verbunden", { exact: true })).toBeVisible();
@@ -48,11 +51,19 @@ test("shared map synchronizes authorized drag-and-drop over WebSocket", async ({
     await page.getByRole("button", { name: "Token platzieren" }).click();
     await page.getByLabel("Token auswählen").selectOption({ label: "Ilyra Mooswacht" });
     await expect(page.getByLabel("Position X", { exact: true })).toHaveValue("20");
+    await page.getByLabel("Tokenbild").setInputFiles(await image("#ff00ff", 96, 128));
+    await page.getByRole("button", { name: "Bild speichern" }).click();
+    await expect(page.getByRole("button", { name: "Bild ersetzen" })).toBeVisible();
     await page.getByRole("combobox", { name: "Typ", exact: true }).selectOption("monster");
     await page.getByRole("combobox", { name: "Monster", exact: true }).selectOption({ label: "Moorläufer" });
     await page.getByRole("button", { name: "Token platzieren" }).click();
     const picker = page.getByLabel("Token auswählen");
     await expect(picker.locator("option")).toHaveCount(3);
+    await picker.selectOption({ label: "Moorläufer" });
+    await page.getByLabel("Tokenbild").setInputFiles(await image("#00ff00", 96, 128));
+    await page.getByRole("button", { name: "Bild speichern" }).click();
+    await expect(page.getByRole("button", { name: "Bild ersetzen" })).toBeVisible();
+    await picker.selectOption({ label: "Ilyra Mooswacht" });
 
     await player.reload();
     await player.getByRole("link", { name: /Ilyra Mooswacht/ }).click();
@@ -76,6 +87,21 @@ test("shared map synchronizes authorized drag-and-drop over WebSocket", async ({
     const scale = Math.min((box.width - 32) / 320, (box.height - 32) / 240);
     const left = box.x + (box.width - 320 * scale) / 2;
     const top = box.y + (box.height - 240 * scale) / 2;
+    await expect.poll(async () => {
+      const screenshot = (await canvas.screenshot({ scale: "css" })).toString("base64");
+      return player.evaluate(async ({ screenshot, heroX, monsterX, y }) => {
+        const data = Uint8Array.from(atob(screenshot), (character) => character.charCodeAt(0));
+        const bitmap = await createImageBitmap(new Blob([data], { type: "image/png" }));
+        const pixels = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!;
+        pixels.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        const [heroRed, heroGreen, heroBlue] = pixels.getImageData(heroX, y, 1, 1).data;
+        const [monsterRed, monsterGreen, monsterBlue] = pixels.getImageData(monsterX, y, 1, 1).data;
+        return heroRed > 235 && heroGreen < 20 && heroBlue > 235
+          && monsterRed < 20 && monsterGreen > 235 && monsterBlue < 20;
+      }, { screenshot, heroX: Math.round(left - box.x + 20 * scale), monsterX: Math.round(left - box.x + 60 * scale),
+        y: Math.round(top - box.y + 20 * scale) });
+    }).toBe(true);
     await player.mouse.move(left + 20 * scale, top + 20 * scale);
     await player.mouse.down();
     await player.mouse.move(left + 100 * scale, top + 100 * scale, { steps: 8 });

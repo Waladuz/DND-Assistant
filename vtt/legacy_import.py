@@ -6,9 +6,10 @@ from uuid import UUID, uuid4
 from sqlalchemy import insert, select
 from sqlalchemy.orm import Session
 
-from .legacy_snapshot import ImportFailure, Snapshot, SourceRow, encode_cell, pg_text
 from .journal import backfill_journal
 from .legacy_encounters import backfill_dm
+from .legacy_portraits import activate_staged_portraits
+from .legacy_snapshot import ImportFailure, Snapshot, SourceRow, encode_cell, legacy_media_path, pg_text
 from .models import (
     Campaign, Character, CharacterItem, CharacterSpell, CharacterStat, ImportIssue, ImportRun,
     ItemDefinition, LegacyRow, SlotOverride, SpellDefinition,
@@ -237,16 +238,6 @@ def map_magic_links(plan: Plan, campaign_id: UUID, characters: dict, spells: dic
             plan.map_row(row, SlotOverride, character_id=char, limits=limits)
 
 
-def media_exists(root: Path, folder: str, reference, extension: str) -> bool:
-    if not isinstance(reference, str) or not pg_text(reference) or not reference.strip() or any(
-        separator in reference for separator in ("/", "\\", ":")
-    ):
-        return False
-    directory = (root / folder).resolve()
-    file = (directory / (reference + extension)).resolve()
-    return directory.is_relative_to(root) and file.is_relative_to(directory) and file.is_file()
-
-
 def flag_source_issues(snapshot: Snapshot, media_root: Path | None) -> None:
     tables = snapshot.tables
     for table, field_name, parent, parent_key, code in (
@@ -285,7 +276,7 @@ def flag_source_issues(snapshot: Snapshot, media_root: Path | None) -> None:
             ("maps", "image_name", "maps", ""),
         ):
             for row in tables.get(table, []):
-                if not media_exists(root, directory, row.values.get(column), extension):
+                if legacy_media_path(root, directory, row.values.get(column), extension) is None:
                     row.issues["missing_media_reference"] = "warning"
 
 
@@ -336,4 +327,7 @@ def activate_import(db: Session, snapshot: Snapshot, slug: str, media_root: Path
             db.execute(insert(ImportIssue), issues)
     journals = backfill_journal(db, campaign.id, run_id)
     dm_data = backfill_dm(db, campaign.id, run_id)
-    return {**report, "runId": str(run_id), "status": "imported", "journal": journals, "dm": dm_data}
+    result = {**report, "runId": str(run_id), "status": "imported", "journal": journals, "dm": dm_data}
+    if media_root is not None:
+        result["portraits"] = activate_staged_portraits(db, campaign.id, run_id, media_root)
+    return result

@@ -11,13 +11,13 @@ def create_legacy_fixture(path: Path) -> None:
                 base_ac INTEGER, base_initiative INTEGER, base_speed INTEGER, base_exp INTEGER,
                 base_background TEXT, att_strength INTEGER, att_dexterity INTEGER, att_constitution INTEGER,
                 sk_acrobatics INTEGER, st_strength INTEGER, death_saves_success INTEGER,
-                hp_max INTEGER, hp_current INTEGER, level_up_notes TEXT, money INTEGER
+                hp_max INTEGER, hp_current INTEGER, level_up_notes TEXT, money INTEGER, portrait_id TEXT
             );
             INSERT INTO character VALUES
               (1, 'Ilyra Mooswacht', 4, 'Elf', 'Waldläuferin', 13, 3, 30, 1700,
-               'Kundschafterin', 9, 17, 14, 5, 2, 0, 20, 12, 'Private fixture notes', 9),
+               'Kundschafterin', 9, 17, 14, 5, 2, 0, 20, 12, 'Private fixture notes', 9, '007'),
               (2, 'Rowan Kieselgrund', 6, 'Zwerg', 'Wizard (Bladesinger)', 11, 0, 25, 800,
-               'Gelehrter', 12, 10, 10, 0, 1, 0, 14, 5, NULL, 0);
+               'Gelehrter', 12, 10, 10, 0, 1, 0, 14, 5, NULL, 0, NULL);
             CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, type REAL, baseValue INTEGER, weight INTEGER);
             INSERT INTO items VALUES (1, 'Wanderstab', 'weapon', 10, 2), (2, 'Proviant', 'replenishable', '2 sp', 0.5);
             CREATE TABLE inventory (characterId INTEGER, itemId INTEGER, isEquipped INTEGER, amount INTEGER);
@@ -36,8 +36,8 @@ def create_legacy_fixture(path: Path) -> None:
             CREATE TABLE maps (map_id INTEGER, map_name TEXT);
             INSERT INTO maps VALUES ('', 'Alter Turm');
             CREATE TABLE enemies (enemy_id INTEGER, name TEXT, hp TEXT, ac INTEGER,
-                                  att_dexterity INTEGER, speed INTEGER, xp INTEGER);
-            INSERT INTO enemies VALUES (1, 'Moorläufer', '2d6+2', 13, 0, 30, 50);
+                                  att_dexterity INTEGER, speed INTEGER, xp INTEGER, portrait_id TEXT);
+            INSERT INTO enemies VALUES (1, 'Moorläufer', '2d6+2', 13, 0, 30, 50, 'moorlaeufer.jpg');
             CREATE TABLE enemy_attacks (enemy_id INTEGER, attack_id INTEGER, attack_name TEXT, attack_description TEXT);
             INSERT INTO enemy_attacks VALUES (1, 1, 'Hieb', 'Treffer im Nahkampf.');
             CREATE TABLE map_enemies (map_id INTEGER, creature_id INTEGER, ind_name TEXT, hp INTEGER);

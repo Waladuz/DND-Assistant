@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import tempfile
@@ -259,6 +260,84 @@ class ReleaseTests(unittest.TestCase):
             for observer in observers:
                 if observer.is_connected("/maps"):
                     observer.disconnect("/maps")
+
+    def test_token_portraits_backfill_replacement_and_map_access(self):
+        def image_file(color):
+            data = BytesIO()
+            Image.new("RGB", (480, 320), color).save(data, format="PNG")
+            data.seek(0)
+            return data, "test.png"
+
+        def add_map():
+            map_id = str(uuid4())
+            response = self.call(self.dm_browser, "POST", self.path + "/maps", csrf=self.dm_csrf,
+                                 data={"id": map_id, "name": "Porträtprobe", "image": image_file("black")})
+            self.assertEqual(response.status_code, 201)
+            return self.path + "/maps/" + map_id
+
+        def command(path, action, payload, revision):
+            response = self.call(self.dm_browser, "POST", path + "/commands", csrf=self.dm_csrf, json={
+                "action": action, "payload": payload, "operationId": str(uuid4()), "expectedRevision": revision,
+            })
+            self.assertEqual(response.status_code, 200)
+            return response.json
+
+        path, other_path = add_map(), add_map()
+        hero_subject = {"kind": "character", "subjectId": str(self.character.id)}
+        hero = command(path, "add_token", hero_subject, 0)["tokens"][0]
+        self.assertIsNone(hero["portraitPath"])
+        command(other_path, "add_token", hero_subject, 0)
+        monster = self.call(self.dm_browser, "GET", self.path + "/dm/library/monsters").json[0]
+        command(path, "add_token", {"kind": "monster", "subjectId": monster["id"]}, 1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "images").mkdir()
+            (root / "enemy").mkdir()
+            Image.new("RGBA", (480, 320), (210, 10, 30, 190)).save(root / "images" / "007.png")
+            Image.new("RGB", (64, 64), "navy").save(root / "enemy" / "moorlaeufer.jpg")
+            runner = self.app.test_cli_runner()
+            args = ["vtt", "activate-portraits", "--campaign", self.slug, "--media-root", directory]
+            report = runner.invoke(args=args)
+            self.assertEqual(report.exit_code, 0, report.output)
+            self.assertEqual(json.loads(report.output), {
+                "characterPortraitsAdded": 1, "monsterPortraitsAdded": 1, "unavailablePortraits": 1,
+            })
+
+            scene = self.call(self.dm_browser, "GET", path).json
+            portraits = {token["kind"]: token["portraitPath"] for token in scene["tokens"]}
+            avatar = self.call(self.dm_browser, "GET", portraits["character"])
+            with Image.open(BytesIO(avatar.data)) as portrait:
+                self.assertEqual((portrait.format, portrait.size), ("WEBP", (256, 256)))
+                self.assertEqual(portrait.getpixel((128, 128))[3], 190)
+            self.assertEqual(self.call(self.dm_browser, "GET", portraits["monster"].replace(path, other_path)).status_code, 404)
+
+            player, joined = self.redeem(self.invite()["token"])
+            self.assertEqual(self.call(player, "GET", portraits["character"]).status_code, 404)
+            self.assertEqual(self.call(self.app.test_client(), "GET", portraits["monster"]).status_code, 401)
+            command(path, "settings", {"name": scene["name"], "cellWidth": 40, "cellHeight": 40, "originX": 0,
+                                      "originY": 0, "gridVisible": True, "snap": True, "published": True}, scene["revision"])
+            self.assertEqual(self.call(player, "GET", portraits["character"]).content_type, "image/webp")
+            self.assertEqual(self.call(player, "GET", portraits["monster"]).content_type, "image/webp")
+
+            upload = f"{path}/tokens/{hero['id']}/portrait"
+            self.assertEqual(self.call(player, "PUT", upload, csrf=joined.json["csrfToken"],
+                                       data={"image": image_file("lime")}).status_code, 403)
+            self.assertEqual(self.call(self.dm_browser, "PUT", upload, csrf=self.dm_csrf,
+                                       data={"image": (BytesIO(b"invalid"), "bad.png")}).status_code, 422)
+            replaced = self.call(self.dm_browser, "PUT", upload, csrf=self.dm_csrf, data={"image": image_file("lime")})
+            self.assertEqual(replaced.status_code, 200, replaced.json)
+            newer = next(token["portraitPath"] for token in replaced.json["tokens"] if token["id"] == hero["id"])
+            self.assertNotEqual(newer, portraits["character"])
+            self.assertEqual(self.call(player, "GET", portraits["character"]).status_code, 404)
+            other_scene = self.call(self.dm_browser, "GET", other_path).json
+            self.assertEqual(other_scene["tokens"][0]["portraitPath"], newer.replace(path, other_path))
+            self.assertEqual(other_scene["revision"], 3)
+
+            report = runner.invoke(args=args)
+            self.assertEqual(report.exit_code, 0, report.output)
+            self.assertEqual(json.loads(report.output)["characterPortraitsAdded"], 0)
+            self.assertEqual(self.call(player, "GET", newer).content_type, "image/webp")
 
     def test_dm_encounter_revision_and_turn_order(self):
         dm_path = self.path + "/dm"

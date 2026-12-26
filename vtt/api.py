@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 from . import campaigns, characters, dm, encounters, identity, journal, maps, play
 from .errors import VttError, invalid, not_found
-from .map_images import MAX_UPLOAD, decode_map
+from .map_images import MAX_UPLOAD, decode_map, decode_portrait
 from .map_stream import notify_map, notify_map_access
 from .models import ItemDefinition, MapImage, Role
 
@@ -365,18 +365,21 @@ def list_maps(campaign_id: UUID):
         return jsonify(maps.list_maps(db, campaign_id, user_for(db)))
 
 
+def uploaded_image(missing_message: str) -> bytes:
+    request.max_content_length = MAX_UPLOAD + 16384
+    request.max_form_memory_size = 100_000
+    request.max_form_parts = 4
+    if request.mimetype != "multipart/form-data" or "image" not in request.files:
+        raise invalid(missing_message)
+    return request.files["image"].stream.read(MAX_UPLOAD + 1)
+
+
 @api.post("/campaigns/<uuid:campaign_id>/maps")
 def upload_map(campaign_id: UUID):
     with database().begin() as db:
         user = user_for(db, write=True)
         campaigns.require_membership(db, campaign_id, user.id, dm=True)
-        request.max_content_length = MAX_UPLOAD + 16384
-        request.max_form_memory_size = 100_000
-        request.max_form_parts = 4
-        if request.mimetype != "multipart/form-data" or "image" not in request.files:
-            raise invalid("Wähle ein Kartenbild aus.")
-        file = request.files["image"]
-        raster = decode_map(file.stream.read(MAX_UPLOAD + 1))
+        raster = decode_map(uploaded_image("Wähle ein Kartenbild aus."))
         encounter = request.form.get("encounterId")
         result = maps.upload_board(db, campaign_id, user, play.uuid_value(request.form.get("id")),
                                    request.form.get("name"), raster, play.uuid_value(encounter) if encounter else None)
@@ -398,6 +401,25 @@ def map_image(campaign_id: UUID, map_id: UUID):
             raise not_found()
         raster = BytesIO(image.data)
     return send_file(raster, mimetype="image/webp", conditional=False)
+
+
+@api.get("/campaigns/<uuid:campaign_id>/maps/<uuid:map_id>/portraits/<uuid:portrait_id>/<int:revision>")
+def token_portrait(campaign_id: UUID, map_id: UUID, portrait_id: UUID, revision: int):
+    with database()() as db:
+        data = maps.read_token_portrait(db, campaign_id, map_id, user_for(db), portrait_id, revision)
+    return send_file(BytesIO(data), mimetype="image/webp", conditional=False)
+
+
+@api.put("/campaigns/<uuid:campaign_id>/maps/<uuid:map_id>/tokens/<uuid:token_id>/portrait")
+def upload_token_portrait(campaign_id: UUID, map_id: UUID, token_id: UUID):
+    with database().begin() as db:
+        user = user_for(db, write=True)
+        campaigns.require_membership(db, campaign_id, user.id, dm=True)
+        raster = decode_portrait(uploaded_image("Wähle ein Tokenbild aus."))
+        result, affected = maps.save_token_portrait(db, campaign_id, map_id, user, token_id, raster)
+    for affected_id, published in affected:
+        notify_map(affected_id, published)
+    return jsonify(result)
 
 
 @api.post("/campaigns/<uuid:campaign_id>/maps/<uuid:map_id>/commands")

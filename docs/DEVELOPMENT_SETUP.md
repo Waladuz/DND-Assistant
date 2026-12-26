@@ -22,6 +22,8 @@ Mit der Spielleitung öffnest du **Legacy TEST → DM-Dashboard**. Unter **Grupp
 
 Für Release 0.4 öffnest du **Legacy TEST → Battle Maps**. Die übernommenen Karten sind zunächst private Entwürfe. Öffne eine Karte, füge unter **Token hinzufügen** einen Charakter oder ein Monster hinzu und ziehe ihn auf die gewünschte Position. Unter **Karteneinstellungen** lassen sich Rasterabstände, Ursprung, Rasteranzeige und Ausrichtung ändern. Mit **Karte freigeben** wird die Karte in der Spielerliste sichtbar. Mitspielende können ausschließlich Tokens ihnen freigegebener Charaktere bewegen. **Live verbunden** zeigt die aktive WebSocket-Verbindung an. Für den Test mit zwei Rollen eignen sich weiterhin getrennte Browserprofile.
 
+Porträts erscheinen auf den Tokens. Als Spielleitung wählst du unter **Tokens** eine Figur aus und lädst mit **Tokenbild** ein Bild hoch oder ersetzt es. Das Bild gilt für diese Figur auf allen Karten der Kampagne. Fehlt ein Bild, zeigt der Token die Initialen.
+
 Der Prozess ist an die Loopback-Adresse gebunden. Falls die lokale Umgebung nach einem Neustart noch nicht läuft, starte PostgreSQL und dann den Webprozess. Bei bereits laufendem PostgreSQL genügt der zweite Befehl.
 
 ```powershell
@@ -97,7 +99,7 @@ Arbeite aus einer abgeschlossenen SQLite-Kopie. Schließe für eine Dateikopie v
 .\.venv-vtt\Scripts\python.exe -B -m flask --app vtt vtt import-legacy .vtt-local\legacy-snapshot.sqlite --campaign legacy-test --media-root .
 ```
 
-Dieselbe Quelle und Mapping-Version ergeben bei Wiederholung `already_imported`. Für einen geänderten Snapshot legst du eine eigene Testkampagne an. Die Option `--media-root` prüft Dateireferenzen. Aus den vorhandenen Medien werden in diesem Release keine Dateien im Browser veröffentlicht.
+Dieselbe Quelle und Mapping-Version ergeben bei Wiederholung `already_imported`. Für einen geänderten Snapshot legst du eine eigene Testkampagne an. Mit `--media-root` prüft der Import die Dateireferenzen und übernimmt beim ersten Import die zugeordneten Porträts.
 
 Neue Importe übernehmen das Journal als DM-private Themen. Für eine bereits unter 0.1 importierte Kampagne zuerst die TEST-Datenbank sichern, `alembic upgrade head` ausführen und dann das Journal einmalig aus dem Staging übernehmen.
 
@@ -122,6 +124,14 @@ Für vorhandene Legacy-Importe lassen sich die Kartenbilder nach der Alembic-Mig
 ```
 
 Der Befehl lädt ausschließlich die referenzierten Bilder aus dem lokalen Ordner `maps`. Sie liegen nach der Übernahme als WebP in PostgreSQL und werden beim Datenbankbackup mitgesichert. Das erstellte Raster übernimmt die Abstände aus dem früheren 800-Pixel-Canvas auf die Originalproportionen. Verknüpfte Gegner werden auf Startfelder gesetzt, weil ihre früheren Positionen nur im laufenden Desktopprozess existierten. Der Befehl lässt sich wiederholen. PNG, JPEG und WebP bis 12 MB und 24 Megapixel werden unterstützt. Die gerenderte Textur hat maximal 4096 Pixel an der längsten Seite.
+
+Für eine bereits importierte Kampagne lassen sich die Tokenbilder nach `alembic upgrade head` ergänzen.
+
+```powershell
+.\.venv-vtt\Scripts\python.exe -B -m flask --app vtt vtt activate-portraits --campaign legacy-test --media-root .
+```
+
+Der Befehl verwendet `character.portrait_id` für `images/<ID>.png` und `enemies.portrait_id` für `enemy/<Dateiname>`. Er ergänzt fehlende Zuordnungen aus dem vorhandenen Import und behält bereits gespeicherte Bilder bei. Die Bilder liegen als WebP mit bis zu 256 × 256 Pixeln in `token_portraits`. Lade eine geöffnete Battle Map anschließend neu.
 
 ### Tests und Wiederherstellung
 

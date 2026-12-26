@@ -515,6 +515,27 @@ class MapImage(Base):
     data: Mapped[bytes] = mapped_column(LargeBinary)
 
 
+class TokenPortrait(Base):
+    __tablename__ = "token_portraits"
+    __table_args__ = (
+        ForeignKeyConstraint(("campaign_id", "character_id"), ("characters.campaign_id", "characters.id"),
+                             name="fk_token_portraits_character", ondelete="CASCADE"),
+        ForeignKeyConstraint(("campaign_id", "monster_id"), ("monsters.campaign_id", "monsters.id"),
+                             name="fk_token_portraits_monster", ondelete="CASCADE"),
+        UniqueConstraint("campaign_id", "character_id", name="uq_token_portraits_character"),
+        UniqueConstraint("campaign_id", "monster_id", name="uq_token_portraits_monster"),
+        CheckConstraint("(character_id IS NULL) <> (monster_id IS NULL)", name="subject"),
+        CheckConstraint("revision >= 0", name="revision"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    campaign_id: Mapped[UUID]
+    character_id: Mapped[UUID | None]
+    monster_id: Mapped[UUID | None]
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    revision: Mapped[int] = mapped_column(server_default="0")
+
+
 class MapToken(Base):
     __tablename__ = "map_tokens"
     __table_args__ = (

@@ -17,6 +17,7 @@ from .journal import backfill_journal
 from .legacy_encounters import backfill_dm
 from .legacy_maps import activate_staged_maps
 from .legacy_import import activate_import, plan_import
+from .legacy_portraits import activate_staged_portraits
 from .legacy_snapshot import ImportFailure, read_snapshot
 from .models import Campaign, ImportRun, Membership, Role, User
 
@@ -168,4 +169,23 @@ def activate_maps(campaign: str, media_root: Path):
             result = activate_staged_maps(db, target.id, run, media_root)
     except SQLAlchemyError:
         raise click.ClickException("Die Kartenübernahme wurde zurückgerollt.") from None
+    click.echo(json.dumps(result, indent=2))
+
+
+@commands.command("activate-portraits")
+@click.option("--campaign", required=True, help="Slug der importierten Zielkampagne.")
+@click.option("--media-root", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
+def activate_portraits(campaign: str, media_root: Path):
+    """Fehlende Tokenbilder aus den lokalen Legacy-Medien ergänzen."""
+    try:
+        with factory().begin() as db:
+            target = db.scalar(select(Campaign).where(Campaign.slug == campaign).with_for_update())
+            if target is None:
+                raise click.ClickException("Die Zielkampagne existiert nicht.")
+            run = db.scalar(select(ImportRun.id).where(ImportRun.campaign_id == target.id))
+            if run is None:
+                raise click.ClickException("Für die Kampagne liegt kein Legacy-Import vor.")
+            result = activate_staged_portraits(db, target.id, run, media_root)
+    except SQLAlchemyError:
+        raise click.ClickException("Die Porträtübernahme wurde zurückgerollt.") from None
     click.echo(json.dumps(result, indent=2))
