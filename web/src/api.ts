@@ -268,12 +268,30 @@ export interface MapAttackResult {
   tempHpLost?: number;
 }
 
+export interface MapInitiative {
+  id: string;
+  status: EncounterSummary["status"];
+  revision: number;
+  round: number;
+  currentTurn: string | null;
+  participants: {
+    id: string;
+    name: string;
+    initiative: number | null;
+    active: boolean;
+    canRoll: boolean;
+    tokenIds: string[];
+  }[];
+}
+
 export interface BattleMapView extends BattleMapSummary {
   width: number;
   height: number;
   revision: number;
   role: Role;
   imagePath: string;
+  fog: { enabled: boolean; revealRadius: number; overlayPath?: string | null };
+  initiative: MapInitiative | null;
   grid: { cellWidth: number; cellHeight: number; originX: number; originY: number; visible: boolean; snap: boolean };
   tokens: BattleToken[];
   attack?: MapAttackResult;

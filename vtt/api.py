@@ -8,7 +8,7 @@ from . import advancement, campaign_settings, campaigns, catalog, characters, dm
 from .errors import VttError, invalid, not_found
 from .map_images import MAX_UPLOAD, decode_map, decode_portrait
 from .map_stream import notify_map, notify_map_access
-from .models import Campaign, MapImage, Role
+from .models import Campaign, Role
 from .rulebooks import LEGACY, SRD_2024
 
 api = Blueprint("api", __name__, url_prefix="/api/v1")
@@ -432,7 +432,7 @@ def encounter_command(campaign_id: UUID, encounter_id: UUID):
         result = encounters.command(db, campaign_id, encounter_id, actor, play.uuid_value(data["operationId"]),
                                     play.integer(data["expectedRevision"], 0, 2_147_483_647, "Revision"),
                                     data["action"], data["payload"])
-        affected = maps.maps_for_encounter(db, campaign_id, encounter_id) if data["action"] in ("remove", "monster_hp") else []
+        affected = maps.maps_for_encounter(db, campaign_id, encounter_id)
     for map_id, shared in affected:
         notify_map(map_id, shared)
     return jsonify(result)
@@ -474,12 +474,15 @@ def show_map(campaign_id: UUID, map_id: UUID):
 @api.get("/campaigns/<uuid:campaign_id>/maps/<uuid:map_id>/image")
 def map_image(campaign_id: UUID, map_id: UUID):
     with database()() as db:
-        maps.access_map(db, campaign_id, map_id, user_for(db))
-        image = db.get(MapImage, map_id)
-        if image is None:
-            raise not_found()
-        raster = BytesIO(image.data)
-    return send_file(raster, mimetype="image/webp", conditional=False)
+        data = maps.read_map_image(db, campaign_id, map_id, user_for(db))
+    return send_file(BytesIO(data), mimetype="image/webp", conditional=False)
+
+
+@api.get("/campaigns/<uuid:campaign_id>/maps/<uuid:map_id>/fog")
+def map_fog_overlay(campaign_id: UUID, map_id: UUID):
+    with database()() as db:
+        data = maps.read_fog_overlay(db, campaign_id, map_id, user_for(db))
+    return send_file(BytesIO(data), mimetype="image/png", conditional=False)
 
 
 @api.get("/campaigns/<uuid:campaign_id>/maps/<uuid:map_id>/portraits/<uuid:portrait_id>/<int:revision>")

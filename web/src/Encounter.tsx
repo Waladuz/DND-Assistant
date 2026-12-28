@@ -71,8 +71,6 @@ function Participants({ encounter, base, run, busy }: { encounter: EncounterView
           <span>TP <strong>{participant.hpCurrent}/{participant.hpMax}</strong></span>
           {participant.monster && <span>RK <strong>{participant.monster.armorClass}</strong></span>}
         </div>
-        {encounter.status === "draft" && participant.initiative === null && participant.bonus === null &&
-          <p className="source-note">Initiative manuell setzen. Der Bonus fehlt.</p>}
         {encounter.status === "draft" && <form className="inline-form"
           onSubmit={(event) => updateNumber(event, participant.id, "value")}>
           <label>Initiative für {participant.name}<input key={participant.initiative ?? ""} name="value" type="number"
@@ -126,7 +124,7 @@ export function EncounterPage({ campaignId, id, session }: { campaignId: string;
     } finally { setBusy(false); }
   }
 
-  const ready = !!data?.participants.length && data.participants.every((entry) => entry.active && entry.initiative !== null);
+  const ready = !!data?.participants.length && data.participants.every((entry) => entry.active);
   return <main className="workspace">
     <BackLink to={`${base}/dm`}>DM-Dashboard</BackLink>
     {error ? <Alert>{error}</Alert> : !data ? <Loading /> : <>
@@ -152,7 +150,7 @@ export function EncounterPage({ campaignId, id, session }: { campaignId: string;
             </form>
             <div className="form-actions encounter-controls">
               <button className="button secondary" type="button" disabled={busy ||
-                !data.participants.some(({ initiative, bonus }) => initiative === null && bonus !== null)}
+                !data.participants.some(({ initiative }) => initiative === null)}
                 onClick={() => void run("roll_missing", {})}><Dices size={17} /> Fehlende Initiative würfeln</button>
               <button className="button primary" type="button" disabled={busy || !ready}
                 onClick={() => void run("start", {})}>Begegnung starten</button>

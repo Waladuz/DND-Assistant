@@ -3,7 +3,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, load_only
 
-from . import rules
+from . import map_fog, rules
 from .character_state import apply_damage
 from .combat_options import damage_expression, manual_option, spell_option, weapon_options
 from .dm import revision_check
@@ -312,9 +312,12 @@ def resolve_attack(db: Session, board: BattleMap, actor: User, role: str, attack
     lost, absorbed = min(before, damage), 0
     if damage and target_character is not None:
         lost, absorbed = apply_damage(target_character, damage)
+        effect = f"{lost} TP und {absorbed} temporäre TP verloren"
+        history = {"summary": f"{profile['name']} von {attacker.name} · {effect}"}
+        if not map_fog.visibility(board).reveals(attacker.x, attacker.y):
+            history["playerSummary"] = f"Angriff aus dem Nebel · {effect}"
         record(db, target_character, actor, "map_damage", uuid4(),
-               {"mapId": str(board.id), "mapOperationId": str(operation_id)},
-               {"summary": f"{profile['name']} von {attacker.name} · {lost} TP und {absorbed} temporäre TP verloren"})
+               {"mapId": str(board.id), "mapOperationId": str(operation_id)}, history)
     elif damage:
         set_monster_hp(target, target_participant, encounter, before - lost)
     result.update(attacker=attacker.name, target=target.name, profile=profile["name"], targetDefeated=before == lost)

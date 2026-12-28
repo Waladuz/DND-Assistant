@@ -289,6 +289,19 @@ progress::-moz-progress-bar { background: var(--green); border-radius: .4rem; }
 .map-workspace { width: min(100%, 93rem); }
 .map-layout, .map-sidebar { display: grid; align-items: start; gap: .85rem; min-width: 0; }
 .map-toolbar { display: flex; padding: .55rem; gap: .4rem; border-bottom: 1px solid var(--border); }
+.map-fog-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .4rem; }
+.map-fog-heading .section-title, .map-fog-heading .source-note { margin: 0; }
+.map-fog-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.map-fog-actions button[aria-pressed=true] { border-color: var(--gold); color: var(--gold); }
+.map-initiative-list { list-style: none; display: grid; gap: .35rem; padding: 0; max-height: 27rem; overflow-y: auto; }
+.map-initiative-list > li { padding: .5rem .65rem; border: 1px solid var(--border); border-radius: .45rem; }
+.map-initiative-list > li[aria-current=true] { border-color: var(--gold); }
+.map-initiative-row { display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; overflow-wrap: anywhere; }
+.map-initiative-row .section-title, .map-initiative-row .source-note { margin: 0; }
+.map-initiative-row small { display: block; color: var(--muted); }
+.map-initiative-value { color: var(--gold); font-variant-numeric: tabular-nums; }
+.map-initiative-actions { display: flex; flex-wrap: wrap; align-items: end; gap: .45rem; }
+.map-initiative-list .map-initiative-actions { margin-top: .5rem; }
 .map-viewer { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: .6rem; background: var(--surface); }
 .map-canvas { width: 100%; height: clamp(17rem, 61dvh, 52rem); background: #161b18; }
 .map-canvas canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }

@@ -7,6 +7,8 @@ import {
   type Campaign, type DashboardData, type LibraryEntry, type MapAttackResult, type SignedIn,
 } from "./api";
 import { AttackDialog, AttackProfiles, type AttackInput } from "./MapCombat";
+import { type FogMode } from "./MapCanvas";
+import { MapInitiativePanel } from "./MapInitiative";
 import { Alert, BackLink, EmptyState, Loading, useResource } from "./ui";
 
 const MapCanvas = lazy(() => import("./MapCanvas"));
@@ -18,7 +20,11 @@ type MapList = {
 };
 
 function newest(current: BattleMapView | undefined, incoming: BattleMapView) {
-  return current && current.revision > incoming.revision ? current : incoming;
+  if (!current) return incoming;
+  if (current.revision > incoming.revision) return current;
+  if (current.revision === incoming.revision && current.initiative && incoming.initiative &&
+      current.initiative.id === incoming.initiative.id && current.initiative.revision > incoming.initiative.revision) return current;
+  return incoming;
 }
 
 function settings(scene: BattleMapView) {
@@ -153,6 +159,46 @@ function MapSettings({ scene, run, busy }: { scene: BattleMapView; run: RunMapCo
   </details>;
 }
 
+function FogPanel({ fog, mode, onMode, run, busy }: {
+  fog: BattleMapView["fog"]; mode: FogMode | null; onMode: (mode: FogMode | null) => void; run: RunMapCommand; busy: boolean;
+}) {
+  const { enabled, revealRadius } = fog;
+  async function toggle() {
+    if (await run("fog_settings", { enabled: !enabled })) onMode(null);
+  }
+
+  return <section className="panel form-stack" aria-labelledby="map-fog-heading">
+    <header className="map-fog-heading">
+      <h2 className="section-title" id="map-fog-heading">Fog of War</h2>
+      <span className="source-note">{enabled ? "Nebel aktiv" : "Nebel aus"}</span>
+    </header>
+    <button type="button" className={`button ${enabled ? "secondary" : "primary"}`} disabled={busy}
+      onClick={() => void toggle()}>{enabled ? "Nebel deaktivieren" : "Nebel aktivieren"}</button>
+    <label>Sicht beim Bewegen
+      <select value={revealRadius} disabled={busy} onChange={(event) => void run("fog_radius", { radius: Number(event.target.value) })}>
+        <option value={0}>Manuell</option>
+        <option value={1}>1 Feld Radius</option>
+        {[2, 3, 4, 5, 6, 7, 8].map((radius) => <option key={radius} value={radius}>{radius} Felder Radius</option>)}
+      </select>
+    </label>
+    {enabled && <>
+      <div className="map-fog-actions">
+        <button type="button" className="button secondary" aria-pressed={mode === "reveal"} disabled={busy}
+          onClick={() => onMode("reveal")}>Aufdecken</button>
+        <button type="button" className="button secondary" aria-pressed={mode === "cover"} disabled={busy}
+          onClick={() => onMode("cover")}>Verhüllen</button>
+        <button type="button" className="button secondary" aria-pressed={mode === null} disabled={busy}
+          onClick={() => onMode(null)}>Tokens bewegen</button>
+        <button type="button" className="text-button" disabled={busy} onClick={() => void run("fog_reset", {})}>
+          Alles verhüllen
+        </button>
+      </div>
+      <small className="source-note">{mode ? "Klicke ein Feld auf der Karte an oder ziehe einen Bereich auf." :
+        "Getönte Flächen sind für Spieler verdeckt."}</small>
+    </>}
+  </section>;
+}
+
 export function BattleMapPage({ campaignId, id, session }: { campaignId: string; id: string; session: SignedIn }) {
   const path = `/campaigns/${campaignId}/maps/${id}`;
   const { data: scene, error, reload, setData } = useResource<BattleMapView>(path, newest);
@@ -160,6 +206,7 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
   const [selected, setSelected] = useState("");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
+  const [fogMode, setFogMode] = useState<FogMode | null>(null);
   const [aim, setAim] = useState<{ attackerId: string; targetId?: string }>();
   const [attackResult, setAttackResult] = useState<MapAttackResult>();
   const [uncertainAttack, setUncertainAttack] = useState(false);
@@ -236,6 +283,7 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
     && (scene?.role === "DM" || entry.kind === "monster")
     && (!source.characterId || entry.characterId !== source.characterId));
   const targets = attacker && !target ? attackTargets(attacker) : undefined;
+  const activeFogMode = scene?.role === "DM" && scene.fog.enabled && !attacker ? fogMode : null;
 
   function chooseToken(tokenId: string) {
     if (aim && attacker) {
@@ -279,6 +327,7 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
         <div className="form-actions">
           <span className={`map-connection ${connected ? "connected" : ""}`} role="status"><Radio size={16} />
             {connected ? "Live verbunden" : "Verbindung wird aufgebaut"}</span>
+          {scene.role !== "DM" && <span className="map-connection">{scene.fog.enabled ? "Nebel aktiv" : "Nebel aus"}</span>}
           {scene.role === "DM" && <button type="button" className="button primary" disabled={busy} onClick={() =>
             void run("settings", { ...settings(scene), published: !scene.published })}>
             {scene.published ? "Freigabe aufheben" : "Karte freigeben"}
@@ -288,16 +337,25 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
       {failure && !(attacker && target) && <Alert>{failure}</Alert>}
       <div className="map-layout">
         <Suspense fallback={<Loading />}><MapCanvas scene={scene} selected={selected} onMove={move} onSelect={chooseToken}
-          targetIds={targets?.map((entry) => entry.id)} /></Suspense>
+          targetIds={targets?.map((entry) => entry.id)} fogMode={activeFogMode}
+          onEditFog={(area, revision) => void run("fog_area", area, revision)} /></Suspense>
         <aside className="map-sidebar">
+          {scene.role === "DM" && <FogPanel fog={scene.fog} mode={activeFogMode}
+            onMode={setFogMode} run={run} busy={busy || Boolean(attacker)} />}
+          <MapInitiativePanel key={scene.initiative?.id ?? "none"} scene={scene} campaignId={campaignId} run={run} busy={busy} />
           <section className="panel">
             <h2 className="section-title">Tokens</h2>
-            {tokens.length === 0 ? <EmptyState>Auf dieser Karte stehen noch keine Tokens.</EmptyState> :
+            {tokens.length === 0 ? <EmptyState>{scene.fog.enabled && scene.role !== "DM" ?
+              "Keine sichtbaren Tokens." : "Auf dieser Karte stehen noch keine Tokens."}</EmptyState> :
               <label>Token auswählen<select value={token?.id ?? ""} disabled={Boolean(attacker)}
                 onChange={(event) => { setSelected(event.target.value); setAim(undefined); }}>
                 <option value="">Auswählen</option>
                 {tokens.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}{!entry.active && " · deaktiviert"}</option>)}
               </select></label>}
+            {scene.role === "PLAYER" && scene.fog.enabled && scene.fog.revealRadius > 0 &&
+              <p className="map-token-health">{tokens.some((entry) => entry.canMove) ?
+                "Bewege deine Figur auf ein benachbartes Feld, um den Nebel aufzudecken." :
+                "Zum Erkunden brauchst du hier einen Token für einen freigegebenen Charakter."}</p>}
             {token?.hp && <p className="map-token-health">{token.hp.current} / {token.hp.maximum} TP
               {token.hp.temporary > 0 && <> · {token.hp.temporary} temporäre TP</>}</p>}
             {token?.defeated && <p className="map-token-health">0 TP · außer Gefecht</p>}

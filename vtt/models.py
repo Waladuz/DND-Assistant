@@ -523,6 +523,8 @@ class BattleMap(Base):
         CheckConstraint("cell_width BETWEEN 4 AND 512 AND cell_height BETWEEN 4 AND 512", name="grid"),
         CheckConstraint("origin_x BETWEEN 0 AND 511 AND origin_y BETWEEN 0 AND 511", name="origin"),
         CheckConstraint("revision >= 0", name="revision"),
+        CheckConstraint("fog_revision >= 0", name="fog_revision"),
+        CheckConstraint("fog_reveal_radius BETWEEN 0 AND 8", name="fog_reveal_radius"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -539,6 +541,10 @@ class BattleMap(Base):
     snap: Mapped[bool] = mapped_column(server_default="true")
     published: Mapped[bool] = mapped_column(server_default="false")
     revision: Mapped[int] = mapped_column(server_default="0")
+    fog_enabled: Mapped[bool] = mapped_column(server_default="false")
+    fog_revision: Mapped[int] = mapped_column(server_default="0")
+    fog_reveal_radius: Mapped[int] = mapped_column(server_default="2")
+    fog_mask: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
     legacy_ordinal: Mapped[int | None]
     created_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"))
 

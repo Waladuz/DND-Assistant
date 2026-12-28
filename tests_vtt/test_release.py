@@ -237,6 +237,254 @@ class ReleaseTests(unittest.TestCase):
             "operationId": str(operation or uuid4()),
         })
 
+    def test_map_initiative_manual_and_automatic_rolls_respect_fog_and_turns(self):
+        path = self.combat_map()
+        player, joined = self.redeem(self.invite()["token"])
+        partner, partner_joined = self.redeem(self.invite()["token"], "partner")
+        self.grant(joined.json["user"]["id"])
+        with self.factory.begin() as db:
+            db.get(Character, self.character.id).initiative = None
+            db.get(CharacterStat, (self.character.id, "ability", "dexterity")).value = 14
+            second = db.scalar(select(Character).where(Character.campaign_id == self.campaign.id,
+                                                        Character.name == "Rowan Kieselgrund"))
+            second.initiative = 3
+            second_id = str(second.id)
+        self.assertEqual(self.call(self.dm_browser, "PUT", f"{self.path}/characters/{second_id}/access/{partner_joined.json['user']['id']}",
+                                   csrf=self.dm_csrf, json={"allowed": True}).status_code, 204)
+        self.assertEqual(self.map_action(path, "prepare_combat", {}, 0).status_code, 422)
+        monster = self.call(self.dm_browser, "GET", self.path + "/dm/library/monsters").json[0]
+        for revision, (kind, subject) in enumerate((
+            ("character", str(self.character.id)), ("character", second_id), ("monster", monster["id"]),
+        )):
+            self.assertEqual(self.map_action(path, "add_token", {"kind": kind, "subjectId": subject}, revision).status_code, 200)
+        settings = {"name": "Initiativeprobe", "cellWidth": 40, "cellHeight": 40, "originX": 0, "originY": 0,
+                    "gridVisible": True, "snap": True, "published": True}
+        self.assertEqual(self.map_action(path, "settings", settings, 3).status_code, 200)
+        self.assertEqual(self.map_action(path, "fog_settings", {"enabled": True}, 4).status_code, 200)
+        prepared = self.map_action(path, "prepare_combat", {}, 5)
+        self.assertEqual(prepared.status_code, 200, prepared.json)
+        initiative = prepared.json["initiative"]
+        hero, other, rival = initiative["participants"]
+        encounter_path = f"{self.path}/encounters/{initiative['id']}"
+        self.assertEqual(self.call(player, "GET", encounter_path).status_code, 403)
+        own = self.call(player, "GET", path).json["initiative"]["participants"]
+        self.assertEqual([entry["id"] for entry in own], [hero["id"]])
+        self.assertTrue(own[0]["canRoll"])
+
+        def player_roll(participant, roll, browser=player, token=joined.json["csrfToken"], operation=None):
+            return self.map_action(path, "roll_initiative", {"participantId": participant["id"], "roll": roll},
+                                   initiative["revision"], browser=browser, csrf=token, operation=operation)
+
+        self.assertEqual(player_roll(other, 20).status_code, 404)
+        self.assertEqual(player_roll(rival, 20).status_code, 404)
+        self.assertEqual(player_roll(hero, 21).status_code, 422)
+        operation = uuid4()
+        manual = player_roll(hero, 12, operation=operation)
+        self.assertEqual(manual.status_code, 200, manual.json)
+        self.assertEqual(manual.json["initiative"]["participants"][0]["initiative"], 14)
+        self.assertEqual(player_roll(hero, 12, operation=operation).json, manual.json)
+        self.assertEqual(player_roll(hero, 20).status_code, 409)
+        with patch("vtt.encounters.rules.roll_die", return_value=7) as die:
+            rolled = player_roll(other, None, partner, partner_joined.json["csrfToken"])
+        die.assert_called_once_with(20)
+        self.assertEqual(rolled.status_code, 200, rolled.json)
+        self.assertEqual(rolled.json["initiative"]["participants"][0]["initiative"], 10)
+
+        current = self.call(self.dm_browser, "GET", path).json["initiative"]
+        encounter = {"encounterId": current["id"]}
+        self.assertEqual(self.map_action(path, "start_combat", encounter, initiative["revision"]).status_code, 409)
+        with patch("vtt.encounters.rules.roll_die", return_value=20) as die:
+            started = self.map_action(path, "start_combat", encounter, current["revision"])
+        die.assert_called_once_with(20)
+        self.assertEqual(started.status_code, 200, started.json)
+        active = started.json["initiative"]
+        self.assertEqual([entry["id"] for entry in active["participants"]], [rival["id"], hero["id"], other["id"]])
+        self.assertEqual((active["round"], active["currentTurn"]), (1, rival["id"]))
+        player_view = self.call(player, "GET", path).json["initiative"]
+        self.assertIsNone(player_view["currentTurn"])
+        self.assertEqual([entry["initiative"] for entry in player_view["participants"]], [14])
+        self.assertEqual(self.map_action(path, "advance_combat", encounter, active["revision"],
+                                         browser=player, csrf=joined.json["csrfToken"]).status_code, 403)
+        advanced = self.map_action(path, "advance_combat", encounter, active["revision"])
+        self.assertEqual(advanced.status_code, 200, advanced.json)
+        self.assertEqual(self.call(player, "GET", path).json["initiative"]["currentTurn"], hero["id"])
+        linked = self.call(self.dm_browser, "GET", encounter_path).json
+        self.assertEqual(linked["currentTurn"], hero["id"])
+
+    def test_map_fog_masks_pixels_tokens_portraits_and_actions(self):
+        path = self.combat_map()
+        player, joined = self.redeem(self.invite()["token"])
+        observer, _ = self.redeem(self.invite()["token"], "observer")
+        self.grant(joined.json["user"]["id"])
+        csrf = joined.json["csrfToken"]
+        monster = self.call(self.dm_browser, "GET", self.path + "/dm/library/monsters").json[0]
+        added = self.map_action(path, "add_token", {"kind": "character", "subjectId": str(self.character.id)}, 0)
+        hero = added.json["tokens"][0]
+        added = self.map_action(path, "add_token", {"kind": "monster", "subjectId": monster["id"]}, 1)
+        rival = next(token for token in added.json["tokens"] if token["kind"] == "monster")
+        portrait = BytesIO()
+        Image.new("RGB", (40, 40), "red").save(portrait, format="PNG")
+        portrait.seek(0)
+        uploaded = self.call(self.dm_browser, "PUT", f"{path}/tokens/{rival['id']}/portrait", csrf=self.dm_csrf,
+                             data={"image": (portrait, "test.png")})
+        self.assertEqual(uploaded.status_code, 200)
+        portrait_path = next(token["portraitPath"] for token in uploaded.json["tokens"] if token["id"] == rival["id"])
+        settings = {"name": "Nebelprobe", "cellWidth": 40, "cellHeight": 40, "originX": 10, "originY": 5,
+                    "gridVisible": True, "snap": True, "published": True}
+        public = self.map_action(path, "settings", settings, uploaded.json["revision"]).json
+        old_image = self.call(player, "GET", path).json["imagePath"]
+        raw = self.call(self.dm_browser, "GET", public["imagePath"]).data
+        self.assertEqual(self.call(player, "GET", old_image).data, raw)
+        self.assertEqual(self.call(player, "GET", portrait_path).status_code, 200)
+
+        enabled = self.map_action(path, "fog_settings", {"enabled": True}, public["revision"])
+        self.assertEqual(enabled.status_code, 200)
+        manual = self.map_action(path, "fog_radius", {"radius": 0}, enabled.json["revision"])
+        self.assertEqual(manual.status_code, 200)
+        scene = manual.json
+        overlay_path = scene["fog"]["overlayPath"]
+        self.assertEqual(self.call(self.dm_browser, "GET", scene["imagePath"]).data, raw)
+        self.assertEqual(self.call(self.dm_browser, "GET", overlay_path).content_type, "image/png")
+        self.assertEqual(self.call(player, "GET", overlay_path).status_code, 404)
+        self.assertEqual(self.call(player, "GET", portrait_path).status_code, 404)
+        view = self.call(player, "GET", path).json
+        self.assertEqual(view["fog"], {"enabled": True, "revealRadius": 0})
+        self.assertEqual([token["id"] for token in view["tokens"]], [hero["id"]])
+        self.assertEqual(self.call(observer, "GET", path).json["tokens"], [])
+        masked = self.call(player, "GET", old_image)
+        self.assertEqual(masked.headers["Cache-Control"], "no-store")
+        with Image.open(BytesIO(masked.data)) as image:
+            self.assertEqual(image.getcolors(), [(240 * 240, (18, 23, 29))])
+        self.assertEqual(self.call(observer, "GET", path + "/image").data, masked.data)
+
+        def attack(attacker, target, profile="unarmed", **extra):
+            return {"tokenId": attacker["id"], "targetId": target["id"], "profileId": profile,
+                    "profileRevision": 0, **extra}
+
+        revision = scene["revision"]
+        self.assertEqual(self.map_action(path, "fog_settings", {"enabled": False}, revision,
+                                         browser=player, csrf=csrf).status_code, 403)
+        self.assertEqual(self.map_action(path, "attack", attack(hero, rival), revision,
+                                         browser=player, csrf=csrf).status_code, 404)
+        self.assertEqual(self.map_action(path, "move", {"tokenId": hero["id"], "x": 70, "y": 20}, hero["revision"],
+                                         browser=player, csrf=csrf).status_code, 422)
+        hit = self.map_action(path, "attack", attack(rival, hero, "free", manualDamage=1), revision)
+        self.assertEqual(hit.status_code, 200, hit.json)
+        player_history = self.call(player, "GET", self.sheet).json["play"]["history"][0]["summary"]
+        self.assertTrue(player_history.startswith("Angriff aus dem Nebel"))
+        self.assertNotIn(rival["name"], player_history)
+        self.assertIn(rival["name"], self.call(self.dm_browser, "GET", self.sheet).json["play"]["history"][0]["summary"])
+
+        # Reverse drag across two cells on a shifted grid. Stored pixels stay in place when the grid changes.
+        area = {"x0": 110, "y0": 43, "x1": 60, "y1": 20, "revealed": True}
+        revision = hit.json["revision"]
+        self.assertEqual(self.map_action(path, "fog_area", {**area, "x0": 240}, revision).status_code, 422)
+        operation = uuid4()
+        opened = self.map_action(path, "fog_area", area, revision, operation=operation)
+        self.assertEqual(opened.status_code, 200)
+        self.assertEqual(self.map_action(path, "fog_area", area, revision, operation=operation).json, opened.json)
+        self.assertEqual(self.map_action(path, "fog_area", area, revision).status_code, 409)
+        view = self.call(player, "GET", path).json
+        self.assertNotEqual(view["imagePath"], old_image)
+        self.assertEqual({token["id"] for token in view["tokens"]}, {hero["id"], rival["id"]})
+        self.assertEqual(self.call(player, "GET", portrait_path).status_code, 200)
+        self.assertEqual([token["id"] for token in self.call(observer, "GET", path).json["tokens"]], [rival["id"]])
+
+        def pixels(browser, endpoint):
+            response = self.call(browser, "GET", endpoint)
+            self.assertEqual(response.status_code, 200)
+            with Image.open(BytesIO(response.data)) as image:
+                return [image.getpixel(point) for point in ((49, 5), (50, 5), (129, 44), (130, 44), (129, 45))]
+
+        fog, cleared = (18, 23, 29), (0, 0, 0)
+        visible_pixels = [fog, cleared, cleared, fog, fog]
+        self.assertEqual(pixels(player, view["imagePath"]), visible_pixels)
+        self.assertEqual([color[3] for color in pixels(self.dm_browser, opened.json["fog"]["overlayPath"])], [165, 0, 0, 165, 165])
+        moved = self.map_action(path, "move", {"tokenId": hero["id"], "x": 109, "y": 43}, hero["revision"],
+                                browser=player, csrf=csrf)
+        self.assertEqual(moved.status_code, 200)
+        moved_hero = next(token for token in moved.json["tokens"] if token["id"] == hero["id"])
+        self.assertEqual((moved_hero["x"], moved_hero["y"]), (110, 25))
+        self.assertEqual(moved.json["imagePath"], view["imagePath"])
+
+        grid = self.map_action(path, "settings", {**settings, "originX": 0}, moved.json["revision"])
+        self.assertEqual(grid.status_code, 200)
+        self.assertEqual(pixels(player, view["imagePath"]), visible_pixels)
+        reset = self.map_action(path, "fog_reset", {}, grid.json["revision"])
+        self.assertEqual(reset.status_code, 200)
+        self.assertEqual(self.call(player, "GET", portrait_path).status_code, 404)
+        self.assertEqual(pixels(player, view["imagePath"]), [fog] * 5)
+        disabled = self.map_action(path, "fog_settings", {"enabled": False}, reset.json["revision"])
+        self.assertEqual(disabled.status_code, 200)
+        self.assertEqual(self.call(player, "GET", path + "/image").data, raw)
+
+    def test_player_movement_reveals_and_persists_shared_fog(self):
+        path = self.combat_map()
+        player, joined = self.redeem(self.invite()["token"])
+        self.grant(joined.json["user"]["id"])
+        observer, observing = self.redeem(self.invite()["token"], "observer")
+        csrf = joined.json["csrfToken"]
+        monster = self.call(self.dm_browser, "GET", self.path + "/dm/library/monsters").json[0]
+        added = self.map_action(path, "add_token", {"kind": "character", "subjectId": str(self.character.id)}, 0)
+        hero = added.json["tokens"][0]
+        added = self.map_action(path, "add_token", {"kind": "monster", "subjectId": monster["id"]}, 1)
+        rival = next(token for token in added.json["tokens"] if token["kind"] == "monster")
+        settings = {"name": "Entdeckung", "cellWidth": 40, "cellHeight": 40, "originX": 10, "originY": 5,
+                    "gridVisible": True, "snap": True, "published": True}
+        published = self.map_action(path, "settings", settings, 2).json
+        enabled = self.map_action(path, "fog_settings", {"enabled": True}, published["revision"]).json
+        self.assertEqual(enabled["fog"]["revealRadius"], 2)
+        initial = self.call(player, "GET", path).json
+
+        def move(token, x, y, **kwargs):
+            return self.map_action(path, "move", {"tokenId": token["id"], "x": x, "y": y}, token["revision"], **kwargs)
+
+        ignored = move(rival, 190, 185)
+        self.assertEqual(ignored.status_code, 200)
+        self.assertEqual(self.call(observer, "GET", path).json["tokens"], [])
+        self.assertEqual(self.call(observer, "GET", path).json["imagePath"], initial["imagePath"])
+        self.assertEqual(self.map_action(path, "fog_radius", {"radius": 9}, ignored.json["revision"]).status_code, 422)
+        self.assertEqual(self.map_action(path, "fog_radius", {"radius": 1}, ignored.json["revision"],
+                                         browser=player, csrf=csrf).status_code, 403)
+        self.assertEqual(move(hero, 190, 185, browser=player, csrf=csrf).status_code, 422)
+        self.assertEqual(move(hero, 70, 25, browser=observer, csrf=observing.json["csrfToken"]).status_code, 404)
+
+        operation = uuid4()
+        first = move(hero, 59, 23, browser=player, csrf=csrf, operation=operation)
+        self.assertEqual(first.status_code, 200, first.json)
+        self.assertEqual(first.json["revision"], ignored.json["revision"] + 1)
+        self.assertNotEqual(first.json["imagePath"], initial["imagePath"])
+        self.assertEqual(move(hero, 59, 23, browser=player, csrf=csrf, operation=operation).json, first.json)
+        discovered = self.call(observer, "GET", path).json
+        moved_hero = discovered["tokens"][0]
+        self.assertEqual((moved_hero["id"], moved_hero["x"], moved_hero["y"]), (hero["id"], 70, 25))
+        self.assertEqual(discovered["imagePath"], first.json["imagePath"])
+
+        def pixels(view, *points):
+            picture = self.call(observer, "GET", view["imagePath"])
+            self.assertEqual(picture.status_code, 200)
+            with Image.open(BytesIO(picture.data)) as rendered:
+                return [rendered.getpixel(point) for point in points]
+
+        cleared, covered = (0, 0, 0), (18, 23, 29)
+        self.assertEqual(pixels(discovered, (0, 0), (169, 124), (170, 124), (169, 125)),
+                         [cleared, cleared, covered, covered])
+        self.assertEqual(move(hero, 110, 25, browser=player, csrf=csrf).status_code, 409)
+        second = move(moved_hero, 150, 105, browser=player, csrf=csrf)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual({token["id"] for token in second.json["tokens"]}, {hero["id"], rival["id"]})
+        self.assertEqual(pixels(second.json, (0, 0), (190, 185), (230, 230)), [cleared, cleared, covered])
+
+        moved_hero = next(token for token in second.json["tokens"] if token["id"] == hero["id"])
+        adjusted = self.map_action(path, "fog_radius", {"radius": 1}, second.json["revision"])
+        self.assertEqual(adjusted.status_code, 200)
+        self.assertEqual(self.call(observer, "GET", path).json["imagePath"], second.json["imagePath"])
+        dragged_by_dm = move(moved_hero, 230, 225)
+        self.assertEqual(dragged_by_dm.status_code, 200)
+        last_view = self.call(observer, "GET", path).json
+        self.assertEqual(last_view["fog"]["revealRadius"], 1)
+        self.assertEqual(pixels(last_view, (0, 0), (230, 230), (160, 230)), [cleared, cleared, covered])
+
     def test_map_attacks_validate_target_range_and_equipment_and_are_idempotent(self):
         path = self.combat_map()
         player, joined = self.redeem(self.invite()["token"])
@@ -998,6 +1246,7 @@ class ReleaseTests(unittest.TestCase):
                 "operationId": str(operation or uuid4()),
             })
 
+        self.assertEqual(action("start", {}, 0).status_code, 422)
         self.assertEqual(action("add", {"kind": "character", "subjectId": character_id, "quantity": 1}, 0).status_code, 200)
         operation = uuid4()
         payload = {"kind": "monster", "subjectId": monster_id, "quantity": 2}
@@ -1005,7 +1254,6 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(added.status_code, 200)
         self.assertEqual(action("add", payload, 1, operation).json, added.json)
         self.assertEqual(action("roll_missing", {}, 1).status_code, 409)
-        self.assertEqual(action("start", {}, 2).status_code, 422)
         updated = self.call(self.dm_browser, "PUT", dm_path + "/library/monsters/" + monster_id, csrf=self.dm_csrf,
                             json={**monster_data, "hpMax": 25, "expectedRevision": 0})
         self.assertEqual(updated.json["hpMax"], 25)

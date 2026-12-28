@@ -9,7 +9,7 @@ from .campaigns import require_membership
 from .dm import action_views, encounter_summary, revision_check
 from .errors import VttError, invalid, not_found
 from .identity import validated_label
-from .models import Character, Encounter, EncounterOperation, MapToken, Monster, Participant, User
+from .models import Character, CharacterStat, Encounter, EncounterOperation, MapToken, Monster, Participant, User
 from .play import integer, uuid_value
 
 COMMANDS = {
@@ -18,6 +18,7 @@ COMMANDS = {
     "finish": set(), "monster_hp": {"participantId", "current"}, "rename": {"name"},
 }
 DRAFT_COMMANDS = {"add", "remove", "initiative", "roll_missing", "start", "rename"}
+TURN_ORDER = (Participant.initiative.desc().nulls_last(), Participant.sequence)
 
 
 def create_encounter(db: Session, campaign_id: UUID, actor: User, encounter_id: UUID, name) -> dict:
@@ -45,7 +46,7 @@ def encounter_view(db: Session, encounter: Encounter) -> dict:
     participants = db.execute(select(Participant, Character.hp_current, Character.hp_max, Character.active)
                               .outerjoin(Character, Character.id == Participant.character_id)
                               .where(Participant.encounter_id == encounter.id)
-                              .order_by(Participant.initiative.desc().nulls_last(), Participant.sequence)).all()
+                              .order_by(*TURN_ORDER)).all()
     values = [
         {"id": str(participant.id), "name": participant.label, "initiative": participant.initiative,
          "bonus": participant.initiative_bonus, "characterId": str(participant.character_id) if participant.character_id else None,
@@ -111,6 +112,29 @@ def get_participant(db: Session, encounter: Encounter, value) -> Participant:
     return participant
 
 
+def roll_initiative(db: Session, participant: Participant, die: int | None = None) -> None:
+    bonus = participant.initiative_bonus
+    if bonus is None:
+        if participant.character_id is not None:
+            character = db.get(Character, participant.character_id)
+            bonus = character.initiative
+            stat = db.get(CharacterStat, (character.id, "ability", "dexterity")) if bonus is None else None
+            dexterity = stat.value if stat is not None else None
+        else:
+            dexterity = db.scalar(select(Monster.dexterity).where(Monster.id == participant.monster_id))
+        if bonus is None:
+            bonus = rules.ability_modifier(dexterity) if dexterity is not None else 0
+    participant.initiative_bonus = bonus
+    participant.initiative = (rules.roll_die(20) if die is None else die) + bonus
+
+
+def roll_missing(db: Session, encounter: Encounter) -> None:
+    for participant in db.scalars(select(Participant).where(
+        Participant.encounter_id == encounter.id, Participant.initiative.is_(None),
+    ).order_by(Participant.sequence)):
+        roll_initiative(db, participant)
+
+
 def execute(db: Session, encounter: Encounter, action: str, payload: dict) -> None:
     allowed_status = "draft" if action in DRAFT_COMMANDS else "active"
     if encounter.status != allowed_status:
@@ -131,26 +155,24 @@ def execute(db: Session, encounter: Encounter, action: str, payload: dict) -> No
             participant = get_participant(db, encounter, payload["participantId"])
             participant.initiative = integer(payload["value"], -1000, 1000, "Initiative")
         case "roll_missing":
-            for participant in db.scalars(select(Participant).where(Participant.encounter_id == encounter.id,
-                                                                    Participant.initiative.is_(None),
-                                                                    Participant.initiative_bonus.is_not(None))):
-                participant.initiative = rules.roll_die(20) + participant.initiative_bonus
+            roll_missing(db, encounter)
         case "rename":
             encounter.name = validated_label(payload["name"], "Der Begegnungsname", 120)
         case "start":
-            roster = db.execute(select(Participant.initiative, Character.active)
+            roster = db.scalars(select(func.coalesce(Character.active, True)).select_from(Participant)
                                 .outerjoin(Character, Character.id == Participant.character_id)
                                 .where(Participant.encounter_id == encounter.id)).all()
-            if any(active is False for _, active in roster):
+            if not roster:
+                raise invalid("Füge vor dem Start mindestens einen Beteiligten hinzu.")
+            if not all(roster):
                 raise invalid("Entferne oder reaktiviere deaktivierte Figuren vor dem Start.")
-            if not roster or any(initiative is None for initiative, _ in roster):
-                raise invalid("Lege vor dem Start die Initiative für alle Beteiligten fest.")
+            roll_missing(db, encounter)
             encounter.status, encounter.round_number, encounter.turn_index = "active", 1, 0
         case "advance":
             active = db.scalars(select(func.coalesce(Character.active, True)).select_from(Participant)
                                 .outerjoin(Character, Character.id == Participant.character_id)
                                 .where(Participant.encounter_id == encounter.id)
-                                .order_by(Participant.initiative.desc().nulls_last(), Participant.sequence)).all()
+                                .order_by(*TURN_ORDER)).all()
             for step in range(1, len(active) + 1):
                 rounds, index = divmod(encounter.turn_index + step, len(active))
                 if active[index]:

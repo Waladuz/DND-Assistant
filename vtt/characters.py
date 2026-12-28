@@ -184,7 +184,7 @@ def character_sheet(db: Session, campaign_id: UUID, character_id: UUID, actor: U
             for spell in spells
         ],
         "slotOverride": override.limits if override else None,
-        "play": play_view(db, character),
+        "play": play_view(db, character, dm=role == Role.DM),
         "hpHistory": [
             {"revision": entry.revision, "previous": entry.previous_hp, "current": entry.current_hp,
              "actor": display_name, "createdAt": entry.created_at.isoformat()}

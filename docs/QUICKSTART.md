@@ -50,7 +50,7 @@ Die Auswahl enthält die Klassen und Spezies des jeweiligen Grundregelwerks, den
 - **Charakterbogen → Werte bearbeiten → Figur verwalten** bietet **Deaktivieren** und **Charakter löschen**. Deaktivierte Figuren verschwinden für Spieler aus der Kampagne und von der Battle Map. Ihre Einträge und Freigaben bleiben erhalten. Öffne sie unter **DM-Dashboard → Gruppe**, um sie zu reaktivieren. Dauerhaft löschen kannst du Figuren ohne Import-, Begegnungs-, Karten- oder Journalbezug nach einer zweiten Bestätigung.
 - **DM-Dashboard → Gruppe** öffnet die Charaktere und NSCs. Unter **Kampagne** kannst du den Namen und nach einer Vorschau die Regelversion ändern. Das Betriebskonto kann Zauber und Gegenstände aus dieser Kampagne für alle Kampagnen freigeben. **Kampagne verwalten** führt zu Einladungen, Freigaben und Gegenstandsanfragen. [Regeln und Katalogfreigabe](RULES.md)
 - **DM-Dashboard → Monster** pflegt Monsterwerte, Notizen und Aktionen. **Stammdaten → Gegenstände** bzw. **Zauber** öffnet den jeweiligen Kampagnenkatalog. Suche nach Namen, wähle einen Treffer zur Bearbeitung oder lege einen neuen Eintrag an. In langen Trefferlisten kannst du im Ergebnisbereich scrollen.
-- **DM-Dashboard → Begegnungen → Neue Begegnung** legt einen Entwurf an. Füge Charaktere, NSCs und eine oder mehrere Instanzen eines Monsters hinzu. Entferne bei Bedarf Beteiligte aus dem Entwurf. Setze die Initiative von Hand oder nutze **Fehlende Initiative würfeln**. Sobald alle Werte gesetzt sind, klicke **Begegnung starten**.
+- **DM-Dashboard → Begegnungen → Neue Begegnung** legt einen Entwurf an. Füge Charaktere, NSCs und eine oder mehrere Instanzen eines Monsters hinzu. Entferne bei Bedarf Beteiligte aus dem Entwurf. Du kannst die Initiative setzen oder **Fehlende Initiative würfeln** nutzen. **Begegnung starten** würfelt noch fehlende Werte und beginnt Runde eins.
 - **Nächster Zug** wechselt zum nächsten Beteiligten und nach dem letzten zur nächsten Runde. Du kannst im Kampf die TP jeder Monsterinstanz separat speichern und ihre **Monsteraktionen** öffnen. Charakter-TP bearbeitest du über den verlinkten Bogen. Schließe den Kampf über **Begegnung beenden** und **Ende bestätigen** ab.
 
 ### Battle Maps
@@ -60,7 +60,22 @@ Die Auswahl enthält die Klassen und Spezies des jeweiligen Grundregelwerks, den
 3. Wähle unter **Tokens** eine Figur aus. Lade bei **Tokenbild** ein Porträt hoch oder ersetze es. Das Bild gilt für dieselbe Figur auf allen Karten der Kampagne. Steht kein Bild zur Verfügung, erscheinen Initialen.
 4. Klicke **Karte freigeben**. Die Karte erscheint bei den Kampagnenmitgliedern. Mitspielende können Tokens der ihnen freigegebenen Charaktere bewegen. **Live verbunden** zeigt die aktive Synchronisierung an. Gespeicherte Tokenpositionen erscheinen beim erneuten Öffnen. Mit **Freigabe aufheben** stellst du die Karte wieder auf privat.
 
+### Fog of War
+
+1. Öffne als Spielleitung eine Battle Map. Wähle im Panel **Fog of War** rechts oberhalb von **Tokens** die **Sicht beim Bewegen** und klicke **Nebel aktivieren**. Beim ersten Aktivieren ist die ganze Karte verhüllt. Getönte Flächen markieren die verhüllten Bereiche in deiner Ansicht. Die Spieleransicht zeigt den Nebelstatus neben der Verbindungsanzeige. Du kannst den Nebel bereits im privaten Entwurf vorbereiten und die Karte anschließend freigeben.
+2. Wähle **Aufdecken** oder **Verhüllen**. Klicke ein Rasterfeld an oder ziehe einen Bereich auf, um mehrere Felder zu bearbeiten. Mit **Tokens bewegen** wechselst du zurück zur Kartensteuerung. Beim Bearbeiten kannst du die Karte mit gedrückter Alt-Taste oder der mittleren Maustaste verschieben.
+3. Die freigegebenen Flächen gelten für die ganze Gruppe. Bei einer Bewegung öffnet sich standardmäßig ein Radius von zwei Rasterfeldern um das Ziel einer Spielerfigur. Spieler können in ein benachbartes verdecktes Feld ziehen oder sich auf bereits aufgedeckte Felder bewegen. Eigene freigegebene Tokens bleiben auch im Nebel sichtbar. Sichtbare Monster stehen als Angriffsziele zur Wahl.
+4. Unter **Sicht beim Bewegen** wählst du den Radius pro Karte. **Manuell** lässt die Spielleitung die sichtbaren Bereiche mit **Aufdecken** und **Verhüllen** bestimmen. Verschiebt die Spielleitung eine Figur mit Spielerfreigabe, greift der eingestellte Radius ebenfalls.
+5. **Alles verhüllen** setzt die Karte vollständig in den Nebel. **Nebel deaktivieren** zeigt die ganze Karte und speichert die bisherigen Freigaben für eine spätere Reaktivierung. Änderungen werden live übertragen und bleiben beim erneuten Öffnen erhalten.
+
 ### Auf der Karte angreifen
+
+1. Platziere die Figuren und klicke rechts unter **Initiative** auf **Kampf vorbereiten**. Das legt eine Begegnung mit den Tokens der Karte an. Bei einer vorhandenen Begegnung im Entwurf kannst du neu platzierte Tokens vorab über **Tokens übernehmen** ergänzen.
+2. In einer freigegebenen Karte können Mitspielende für ihre Figuren **Initiative würfeln** oder ein selbst gewürfeltes **W20-Ergebnis** eintragen. Der Server addiert den Initiativebonus. Wo der Bonus fehlt, verwendet die App den Geschicklichkeitsmodifikator oder `0` bei fehlendem Attribut.
+3. **Kampf starten** würfelt alle offenen Initiativen. Erfasste Ergebnisse gelten weiter. Die Reihenfolge läuft absteigend nach Wert. Bei Gleichstand entscheidet die Reihenfolge der Aufnahme in die Begegnung. **Nächster Zug** aktualisiert die Liste und markiert den aktiven Token. Spieler sehen eigene Figuren und sichtbare Gegner in der Reihenfolge.
+4. **Kampf beenden → Ende bestätigen** schließt die Begegnung. **Kampf vorbereiten** legt auf derselben Karte eine neue Begegnung an.
+
+#### Angriffe ausführen
 
 1. Wähle deinen Token auf der Karte oder in der Liste **Tokens**. Ziehe ihn bei Bedarf in Reichweite.
 2. Klicke **Angriff starten**. Wähle den markierten Gegner auf der Karte oder im Feld **Angriffsziel**. Mitspielende verwenden ihre freigegebenen Charaktere gegen Monster. Die Spielleitung kann mit jedem Token andere Figuren auf der Karte angreifen.
@@ -84,6 +99,8 @@ Die Auswahl enthält die Klassen und Spezies des jeweiligen Grundregelwerks, den
 | **0.5, erster Schritt** | Feste Regelversion pro Kampagne und Einzelklassen-Stufenaufstieg mit Vorschau, Subklassenwahl und Rücknahme. |
 | **0.5, Stufenaufstieg 2024** | Klassen- und Subklassenfähigkeiten in Vorschau und Charakterbogen, Vorschau für Mitspielende und regelgeprüfte Attributsverbesserungen. |
 | **0.5, Kartenkampf** | Zielwahl, hinterlegte Waffen-, Zauber- und Fähigkeitsangriffe, Treffer- und Schadenswürfe sowie synchronisierte Trefferpunkte. |
+| **0.6, erster Schritt** | Manueller Fog of War mit gemeinsamem Sichtstand pro Karte, serverseitig maskiertem Kartenbild und gefilterten Tokens. |
+| **0.6, Erkunden** | Bewegungen von Spielerfiguren decken Felder im einstellbaren Sichtradius auf. |
 
 - **Browser** nutzt React und TypeScript, gebaut mit Vite. PixiJS zeichnet Karten und Tokens.
 - **Server** nutzt Python und Flask als modularen Monolithen. Flask liefert die Web-App und die HTTP-API aus. Flask-SocketIO unter gevent meldet Kartenänderungen. Zugriffsprüfungen und Schreibvorgänge laufen serverseitig. Revisionen erkennen konkurrierende Änderungen. `vtt/rules.py` enthält die bisherigen Legacy-Regeln für Würfe, Trefferwürfel und Standard-Zauberplätze.

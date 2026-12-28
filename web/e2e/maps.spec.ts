@@ -46,6 +46,10 @@ test("shared map synchronizes movement and attacks over WebSocket", async ({ bro
     await page.getByLabel("Kartenbild").setInputFiles(await image("#39443a", 320, 240));
     await page.getByRole("button", { name: "Karte hochladen" }).click();
     await expect(page.getByRole("heading", { name: "Kartenprobe" })).toBeVisible();
+    const fogTools = page.getByRole("region", { name: "Fog of War" });
+    const revealRadius = fogTools.getByRole("combobox", { name: "Sicht beim Bewegen", exact: true });
+    await expect(fogTools.getByRole("button", { name: "Nebel aktivieren" })).toBeVisible();
+    await expect(revealRadius).toHaveValue("2");
     await expect(page.getByText("Live verbunden", { exact: true })).toBeVisible();
     await page.getByRole("combobox", { name: "Charakter", exact: true }).selectOption({ label: "Ilyra Mooswacht" });
     await page.getByRole("button", { name: "Token platzieren" }).click();
@@ -93,6 +97,7 @@ test("shared map synchronizes movement and attacks over WebSocket", async ({ bro
     await player.getByRole("button", { name: "Aktualisieren", exact: true }).click();
     await player.getByRole("link", { name: "Kartenprobe", exact: true }).click();
     await expect(player.getByText("Live verbunden", { exact: true })).toBeVisible();
+    await expect(player.getByText("Nebel aus", { exact: true })).toBeVisible();
 
     await player.getByLabel("Token auswählen").selectOption({ label: "Moorläufer" });
     await expect(player.getByRole("button", { name: "Token bewegen" })).toHaveCount(0);
@@ -106,20 +111,23 @@ test("shared map synchronizes movement and attacks over WebSocket", async ({ bro
     const scale = Math.min((box.width - 32) / 320, (box.height - 32) / 240);
     const left = box.x + (box.width - 320 * scale) / 2;
     const top = box.y + (box.height - 240 * scale) / 2;
-    await expect.poll(async () => {
+    async function pixelsAt(points: [number, number][]) {
       const screenshot = (await canvas.screenshot({ scale: "css" })).toString("base64");
-      return player.evaluate(async ({ screenshot, heroX, monsterX, y }) => {
+      const positions = points.map(([x, y]) => [Math.round(left - box.x + x * scale), Math.round(top - box.y + y * scale)]);
+      return player.evaluate(async ({ screenshot, positions }) => {
         const data = Uint8Array.from(atob(screenshot), (character) => character.charCodeAt(0));
         const bitmap = await createImageBitmap(new Blob([data], { type: "image/png" }));
         const pixels = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!;
         pixels.drawImage(bitmap, 0, 0);
         bitmap.close();
-        const [heroRed, heroGreen, heroBlue] = pixels.getImageData(heroX, y, 1, 1).data;
-        const [monsterRed, monsterGreen, monsterBlue] = pixels.getImageData(monsterX, y, 1, 1).data;
-        return heroRed > 235 && heroGreen < 20 && heroBlue > 235
-          && monsterRed < 20 && monsterGreen > 235 && monsterBlue < 20;
-      }, { screenshot, heroX: Math.round(left - box.x + 20 * scale), monsterX: Math.round(left - box.x + 60 * scale),
-        y: Math.round(top - box.y + 20 * scale) });
+        return positions.map(([x, y]) => Array.from(pixels.getImageData(x!, y!, 1, 1).data.slice(0, 3)));
+      }, { screenshot, positions });
+    }
+    await expect.poll(async () => {
+      const [[heroRed, heroGreen, heroBlue], [monsterRed, monsterGreen, monsterBlue]] =
+        await pixelsAt([[20, 20], [60, 20]]);
+      return heroRed! > 235 && heroGreen! < 20 && heroBlue! > 235
+        && monsterRed! < 20 && monsterGreen! > 235 && monsterBlue! < 20;
     }).toBe(true);
     await player.mouse.move(left + 20 * scale, top + 20 * scale);
     await player.mouse.down();
@@ -168,10 +176,77 @@ test("shared map synchronizes movement and attacks over WebSocket", async ({ bro
     await expect(dmAttack.getByText("Moorläufer hat 0 TP.")).toBeVisible();
     await dmAttack.getByRole("button", { name: "Schließen", exact: true }).click();
 
+    const visibleEnemy = player.getByRole("option", { name: "Moorläufer", exact: true });
+    await expect(player.getByRole("region", { name: "Fog of War" })).toHaveCount(0);
+    await fogTools.getByRole("button", { name: "Nebel aktivieren" }).click();
+    await expect(player.getByText("Nebel aktiv", { exact: true })).toBeVisible();
+    await expect(visibleEnemy).toHaveCount(0);
+    await expect(picker.locator("option", { hasText: "Moorläufer" })).toHaveCount(1);
+    await expect.poll(() => pixelsAt([[105, 20]])).toEqual([[18, 23, 29]]);
+
+    await page.getByRole("button", { name: "Ganze Karte anzeigen" }).click();
+    const dmCanvas = page.getByRole("img", { name: "Interaktive Karte Kartenprobe" });
+    const dmBox = (await dmCanvas.boundingBox())!;
+    const dmScale = Math.min((dmBox.width - 32) / 320, (dmBox.height - 32) / 240);
+    const dmLeft = dmBox.x + (dmBox.width - 320 * dmScale) / 2;
+    const dmTop = dmBox.y + (dmBox.height - 240 * dmScale) / 2;
+    await fogTools.getByRole("button", { name: "Aufdecken", exact: true }).click();
+    await page.mouse.move(dmLeft + 45 * dmScale, dmTop + 10 * dmScale);
+    await page.mouse.down();
+    await page.mouse.move(dmLeft + 105 * dmScale, dmTop + 105 * dmScale, { steps: 6 });
+    await page.mouse.up();
+    await expect(visibleEnemy).toHaveCount(1);
+    await expect.poll(async () => (await pixelsAt([[105, 20]]))[0][1]).toBeGreaterThan(50);
+
+    await fogTools.getByRole("button", { name: "Verhüllen", exact: true }).click();
+    await page.mouse.click(dmLeft + 60 * dmScale, dmTop + 20 * dmScale);
+    await expect(visibleEnemy).toHaveCount(0);
+
+    await expect(revealRadius).toHaveValue("2");
+    await revealRadius.selectOption("1");
+    await expect(revealRadius).toHaveValue("1");
+    await fogTools.getByRole("button", { name: "Alles verhüllen" }).click();
+    await expect.poll(() => pixelsAt([[105, 20]])).toEqual([[18, 23, 29]]);
+    await player.mouse.move(left + 100 * scale, top + 100 * scale);
+    await player.mouse.down();
+    await player.mouse.move(left + 100 * scale, top + 60 * scale, { steps: 6 });
+    await player.mouse.up();
+    await expect(visibleEnemy).toHaveCount(1);
+    await expect(page.getByLabel("Position Y", { exact: true })).toHaveValue("60");
+    await expect.poll(async () => (await pixelsAt([[105, 20]]))[0][1]).toBeGreaterThan(50);
+
     await player.reload();
     await expect(player.getByText("Live verbunden", { exact: true })).toBeVisible();
+    await expect(visibleEnemy).toHaveCount(1);
     await player.getByLabel("Token auswählen").selectOption({ label: "Ilyra Mooswacht" });
     await expect(player.getByLabel("Position X", { exact: true })).toHaveValue("100");
+
+    const dmInitiative = page.getByRole("region", { name: "Initiative", exact: true });
+    const playerInitiative = player.getByRole("region", { name: "Initiative", exact: true });
+    await dmInitiative.getByRole("button", { name: "Kampf vorbereiten" }).click();
+    await playerInitiative.getByLabel("Eigenes W20-Ergebnis").fill("17");
+    await playerInitiative.getByRole("button", { name: "Übernehmen", exact: true }).click();
+    await expect(playerInitiative.getByRole("button", { name: "Initiative würfeln" })).toHaveCount(0);
+    await expect(dmInitiative.getByRole("listitem").filter({ hasText: "Ilyra Mooswacht" })
+      .locator(".map-initiative-value")).not.toHaveText("–");
+    await dmInitiative.getByRole("button", { name: "Kampf starten" }).click();
+    await expect(playerInitiative.getByText("Runde 1", { exact: true })).toBeVisible();
+    const dmOrder = dmInitiative.getByRole("list", { name: "Initiativereihenfolge" });
+    const playerOrder = playerInitiative.getByRole("list", { name: "Initiativereihenfolge" });
+    const scores = (await dmOrder.locator(".map-initiative-value").allTextContents()).map(Number);
+    expect(scores).toHaveLength(2);
+    expect(scores.every(Number.isFinite)).toBe(true);
+    expect(scores).toEqual([...scores].sort((a, b) => b - a));
+    const first = dmOrder.getByRole("listitem").first();
+    const second = dmOrder.getByRole("listitem").nth(1);
+    await expect(first).toHaveAttribute("aria-current", "true");
+    await dmInitiative.getByRole("button", { name: "Nächster Zug" }).click();
+    await expect(second).toHaveAttribute("aria-current", "true");
+    await expect(playerOrder.getByRole("listitem").nth(1)).toHaveAttribute("aria-current", "true");
+    await dmInitiative.getByRole("button", { name: "Kampf beenden" }).click();
+    await dmInitiative.getByRole("button", { name: "Ende bestätigen" }).click();
+    await expect(playerInitiative.getByText("Beendet", { exact: true })).toBeVisible();
+
     await page.getByRole("button", { name: "Freigabe aufheben" }).click();
     await expect(player.getByRole("alert")).toContainText("nicht verfügbar");
     await expect(canvas).toHaveCount(0);

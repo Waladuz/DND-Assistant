@@ -39,7 +39,7 @@ def resources_view(db: Session, character: Character) -> dict:
     }
 
 
-def play_view(db: Session, character: Character) -> dict:
+def play_view(db: Session, character: Character, *, dm: bool) -> dict:
     events = db.execute(select(CharacterEvent, User.display_name).join(User, User.id == CharacterEvent.actor_id)
                         .where(CharacterEvent.character_id == character.id, CharacterEvent.revision <= character.revision)
                         .order_by(CharacterEvent.revision.desc()).limit(30))
@@ -48,7 +48,8 @@ def play_view(db: Session, character: Character) -> dict:
         "requests": requests_view(db, character.campaign_id, character.id),
         "history": [
             {"revision": event.revision, "actor": actor, "createdAt": event.created_at.isoformat(),
-             "summary": event.result["summary"], "condition": event.result.get("condition")}
+             "summary": event.result["summary"] if dm else event.result.get("playerSummary", event.result["summary"]),
+             "condition": event.result.get("condition")}
             for event, actor in events
         ],
     }
