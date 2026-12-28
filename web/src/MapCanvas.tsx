@@ -22,6 +22,7 @@ class MapViewport {
   private autoFit = true;
   private disposed = false;
   private selected?: string;
+  private targetIds?: string[];
   private portraitRefresh?: number;
 
   constructor(
@@ -75,10 +76,12 @@ class MapViewport {
     this.world.position.set(anchor.x - worldPoint.x * scale, anchor.y - worldPoint.y * scale);
   }
 
-  sync(scene: BattleMapView, selected = this.selected) {
+  sync(scene: BattleMapView, selected = this.selected, targetIds: string[] | null | undefined = this.targetIds) {
     if (this.disposed) return;
     this.scene = scene;
     this.selected = selected;
+    this.targetIds = targetIds ?? undefined;
+    this.app.canvas.classList.toggle("map-targeting", Boolean(targetIds));
     this.app.canvas.setAttribute("aria-label", `Interaktive Karte ${scene.name}`);
     const grid = scene.grid;
     this.grid.clear();
@@ -115,7 +118,12 @@ class MapViewport {
     const texture = token.portraitPath ? this.loadPortrait(token.portraitPath) : undefined;
     const radius = this.markerRadius(Boolean(texture));
     const fill = token.kind === "monster" ? 0x713a2e : 0x263e39;
-    const outline = { width: Math.max(1, radius * .11), color: this.selected === token.id ? 0xffffff : 0xe6cda1 };
+    const target = this.targetIds?.includes(token.id);
+    const outline = {
+      width: Math.max(1, radius * (target ? .19 : .11)),
+      color: target ? 0xf6a37a : this.selected === token.id ? 0xffffff : 0xe6cda1,
+    };
+    marker.alpha = token.defeated || !token.active ? .46 : this.targetIds && !target && this.selected !== token.id ? .65 : 1;
     if (texture) {
       const size = radius * 2;
       const sprite = new Sprite(texture);
@@ -174,13 +182,17 @@ class MapViewport {
     const start = this.screenPoint(event);
     const world = this.toWorld(start);
     const token = [...this.scene.tokens].reverse().find((item) => {
+      if (this.targetIds && !this.targetIds.includes(item.id)) return false;
       const x = item.x - world.x;
       const y = item.y - world.y;
       const hasPortrait = Boolean(item.portraitPath && this.portraits.get(item.portraitPath)?.texture);
       const distance = hasPortrait ? Math.max(Math.abs(x), Math.abs(y)) : Math.hypot(x, y);
       return distance <= this.markerRadius(hasPortrait);
     });
-    if (token) this.selectToken(token.id);
+    if (token) {
+      this.selectToken(token.id);
+      if (this.targetIds) return;
+    }
     this.drag = token?.canMove
       ? { pointer: event.pointerId, start, token, offset: { x: token.x - world.x, y: token.y - world.y } }
       : { pointer: event.pointerId, start, offset: { x: this.world.x, y: this.world.y } };
@@ -247,15 +259,15 @@ class MapViewport {
   }
 }
 
-export default function MapCanvas({ scene, selected, onMove, onSelect }: {
-  scene: BattleMapView; selected: string; onMove: MoveToken; onSelect: (id: string) => void;
+export default function MapCanvas({ scene, selected, onMove, onSelect, targetIds }: {
+  scene: BattleMapView; selected: string; onMove: MoveToken; onSelect: (id: string) => void; targetIds?: string[];
 }) {
   const host = useRef<HTMLDivElement>(null);
   const viewport = useRef<MapViewport | undefined>(undefined);
-  const current = useRef({ scene, selected, onMove, onSelect });
+  const current = useRef({ scene, selected, onMove, onSelect, targetIds });
   const [ready, setReady] = useState(false);
   const [error, setError] = useState(false);
-  current.current = { scene, selected, onMove, onSelect };
+  current.current = { scene, selected, onMove, onSelect, targetIds };
 
   useEffect(() => {
     const element = host.current!;
@@ -277,7 +289,7 @@ export default function MapCanvas({ scene, selected, onMove, onSelect }: {
       }
       viewport.current = new MapViewport(app, element, Texture.from(image), current.current.scene,
         (token, point) => current.current.onMove(token, point), (id) => current.current.onSelect(id));
-      viewport.current.sync(current.current.scene, current.current.selected);
+      viewport.current.sync(current.current.scene, current.current.selected, current.current.targetIds ?? null);
       setReady(true);
     };
     void start().catch(() => { if (active) setError(true); });
@@ -287,7 +299,7 @@ export default function MapCanvas({ scene, selected, onMove, onSelect }: {
       viewport.current = undefined;
     };
   }, [scene.id, scene.imagePath]);
-  useEffect(() => viewport.current?.sync(scene, selected), [scene, selected]);
+  useEffect(() => viewport.current?.sync(scene, selected, targetIds ?? null), [scene, selected, targetIds]);
 
   return <section className="map-viewer" aria-label="Kartenansicht">
     <div className="map-toolbar">

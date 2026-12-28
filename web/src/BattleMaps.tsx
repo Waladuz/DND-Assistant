@@ -1,11 +1,12 @@
-import { ImagePlus, Map as MapIcon, Radio } from "lucide-react";
+import { Crosshair, ImagePlus, Map as MapIcon, Radio } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import { io } from "socket.io-client";
 import {
-  api, ApiError, errorMessage, type BattleMapSummary, type BattleMapView, type BattleToken, type Campaign,
-  type DashboardData, type LibraryEntry, type SignedIn,
+  api, ApiError, errorMessage, type AttackProfile, type BattleMapSummary, type BattleMapView, type BattleToken,
+  type Campaign, type DashboardData, type LibraryEntry, type MapAttackResult, type SignedIn,
 } from "./api";
+import { AttackDialog, AttackProfiles, type AttackInput } from "./MapCombat";
 import { Alert, BackLink, EmptyState, Loading, useResource } from "./ui";
 
 const MapCanvas = lazy(() => import("./MapCanvas"));
@@ -92,6 +93,7 @@ export function BattleMapList({ campaignId, session }: { campaignId: string; ses
 }
 
 type RunMapCommand = (action: string, payload: object, revision?: number) => Promise<boolean>;
+type MapCommand = { operationId: string; expectedRevision: number; action: string; payload: object };
 
 function TokenPicker({ campaignId, run, busy }: { campaignId: string; run: RunMapCommand; busy: boolean }) {
   const base = `/campaigns/${campaignId}/dm`;
@@ -99,7 +101,7 @@ function TokenPicker({ campaignId, run, busy }: { campaignId: string; run: RunMa
   const [subject, setSubject] = useState("");
   const { data: dashboard, error } = useResource<DashboardData>(base);
   const { data: monsters, error: monsterError } = useResource<LibraryEntry[]>(`${base}/library/monsters`);
-  const options = kind === "character" ? dashboard?.characters : monsters;
+  const options = kind === "character" ? dashboard?.characters.filter(({ active }) => active) : monsters;
 
   async function add(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -158,9 +160,13 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
   const [selected, setSelected] = useState("");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
+  const [aim, setAim] = useState<{ attackerId: string; targetId?: string }>();
+  const [attackResult, setAttackResult] = useState<MapAttackResult>();
+  const [uncertainAttack, setUncertainAttack] = useState(false);
   const sending = useRef(false);
   const refetch = useRef(reload);
-  const retry = useRef<{ key: string; id: string } | undefined>(undefined);
+  const retry = useRef<{ key: string; command: MapCommand } | undefined>(undefined);
+  const attackButton = useRef<HTMLButtonElement>(null);
   refetch.current = reload;
 
   useEffect(() => {
@@ -173,23 +179,28 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
     return () => { stream.disconnect(); };
   }, [campaignId, id, session.csrfToken]);
 
-  async function updateMap(resource: string, method: "POST" | "PUT", body: object) {
+  async function updateMap(resource: string, method: "POST" | "PUT", body: object, isAttack = false) {
     if (sending.current) return false;
     sending.current = true;
     setBusy(true);
     setFailure("");
     try {
-      const fresh = await api<BattleMapView>(`${path}/${resource}`, {
+      const { attack, ...fresh } = await api<BattleMapView>(`${path}/${resource}`, {
         method, csrf: session.csrfToken, body,
       });
       setData((current) => newest(current, fresh));
       if (method === "POST") retry.current = undefined;
+      if (attack) setAttackResult(attack);
+      if (isAttack) setUncertainAttack(false);
       return true;
     } catch (problem) {
       setFailure(errorMessage(problem));
       if (problem instanceof ApiError) {
         if (method === "POST") retry.current = undefined;
+        if (isAttack) setUncertainAttack(false);
         reload();
+      } else if (isAttack) {
+        setUncertainAttack(true);
       }
       return false;
     } finally {
@@ -201,8 +212,10 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
   async function run(action: string, payload: object, revision = scene?.revision ?? 0) {
     if (!scene || sending.current) return false;
     const key = JSON.stringify([action, payload, revision]);
-    if (retry.current?.key !== key) retry.current = { key, id: crypto.randomUUID() };
-    return updateMap("commands", "POST", { operationId: retry.current.id, expectedRevision: revision, action, payload });
+    if (retry.current?.key !== key) {
+      retry.current = { key, command: { operationId: crypto.randomUUID(), expectedRevision: revision, action, payload } };
+    }
+    return updateMap("commands", "POST", retry.current.command, action === "attack");
   }
 
   function move(token: BattleToken, point: { x: number; y: number }) {
@@ -217,6 +230,47 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
 
   const tokens = scene?.tokens ?? [];
   const token = tokens.find((entry) => entry.id === selected);
+  const attacker = tokens.find((entry) => entry.id === aim?.attackerId && entry.canMove);
+  const target = tokens.find((entry) => entry.id === aim?.targetId);
+  const attackTargets = (source: BattleToken) => tokens.filter((entry) => entry.id !== source.id && entry.active && !entry.defeated
+    && (scene?.role === "DM" || entry.kind === "monster")
+    && (!source.characterId || entry.characterId !== source.characterId));
+  const targets = attacker && !target ? attackTargets(attacker) : undefined;
+
+  function chooseToken(tokenId: string) {
+    if (aim && attacker) {
+      if (!sending.current && targets?.some((entry) => entry.id === tokenId)) {
+        setAttackResult(undefined);
+        setUncertainAttack(false);
+        setFailure("");
+        setAim({ attackerId: attacker.id, targetId: tokenId });
+      }
+    } else {
+      setSelected(tokenId);
+    }
+  }
+
+  function endAttack() {
+    if (retry.current?.command.action === "attack") retry.current = undefined;
+    setAim(undefined);
+    setAttackResult(undefined);
+    setUncertainAttack(false);
+    setFailure("");
+    requestAnimationFrame(() => attackButton.current?.focus());
+  }
+
+  function rollAttack(profile: AttackProfile, input: AttackInput) {
+    if (!attacker || !target) return;
+    void run("attack", {
+      tokenId: attacker.id, targetId: target.id, profileId: profile.id, profileRevision: profile.revision, ...input,
+    });
+  }
+
+  function retryAttack() {
+    const command = retry.current?.command;
+    if (command?.action === "attack") void updateMap("commands", "POST", command, true);
+  }
+
   return <main className="workspace map-workspace">
     <BackLink to={`/campaigns/${campaignId}/maps`}>Battle Maps</BackLink>
     {error ? <Alert>{error}</Alert> : !scene ? <Loading /> : <>
@@ -231,29 +285,59 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
           </button>}
         </div>
       </header>
-      {failure && <Alert>{failure}</Alert>}
+      {failure && !(attacker && target) && <Alert>{failure}</Alert>}
       <div className="map-layout">
-        <Suspense fallback={<Loading />}><MapCanvas scene={scene} selected={selected} onMove={move} onSelect={setSelected} /></Suspense>
+        <Suspense fallback={<Loading />}><MapCanvas scene={scene} selected={selected} onMove={move} onSelect={chooseToken}
+          targetIds={targets?.map((entry) => entry.id)} /></Suspense>
         <aside className="map-sidebar">
           <section className="panel">
             <h2 className="section-title">Tokens</h2>
             {tokens.length === 0 ? <EmptyState>Auf dieser Karte stehen noch keine Tokens.</EmptyState> :
-              <label>Token auswählen<select value={token?.id ?? ""} onChange={(event) => setSelected(event.target.value)}>
+              <label>Token auswählen<select value={token?.id ?? ""} disabled={Boolean(attacker)}
+                onChange={(event) => { setSelected(event.target.value); setAim(undefined); }}>
                 <option value="">Auswählen</option>
-                {tokens.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+                {tokens.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}{!entry.active && " · deaktiviert"}</option>)}
               </select></label>}
+            {token?.hp && <p className="map-token-health">{token.hp.current} / {token.hp.maximum} TP
+              {token.hp.temporary > 0 && <> · {token.hp.temporary} temporäre TP</>}</p>}
+            {token?.defeated && <p className="map-token-health">0 TP · außer Gefecht</p>}
+            {attacker && targets ? <div className="map-aim form-stack">
+              <p role="status">Wähle ein Ziel auf der Karte.</p>
+              <label>Angriffsziel<select value="" onChange={(event) => chooseToken(event.target.value)}>
+                <option value="">Ziel auswählen</option>
+                {targets.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}
+                  {tokens.filter((item) => item.name === entry.name).length > 1 ? ` (${entry.x}, ${entry.y})` : ""}</option>)}
+              </select></label>
+              <button type="button" className="button secondary" onClick={endAttack}>Zielwahl abbrechen</button>
+            </div> : token?.canMove && !attacker && <div className="map-aim">
+              <button type="button" ref={attackButton} className="button primary"
+                disabled={busy || token.defeated || !token.attacks.some((entry) => entry.available) || !attackTargets(token).length}
+                onClick={() => { setFailure(""); setAim({ attackerId: token.id }); }}><Crosshair size={18} /> Angriff starten</button>
+              {!token.defeated && !token.attacks.some((entry) => entry.available) && <small>Für diese Figur ist kein Angriff verfügbar.</small>}
+              {!token.defeated && !attackTargets(token).length && <small>Auf dieser Karte ist kein aktives Ziel verfügbar.</small>}
+            </div>}
             {token?.canMove && <form className="form-stack map-token-form" key={`${token.id}/${token.revision}`} onSubmit={(event) => {
               event.preventDefault();
+              if (attacker) return;
               const values = new FormData(event.currentTarget);
               void move(token, { x: Number(values.get("x")), y: Number(values.get("y")) });
             }}>
               <div className="map-coordinate-grid">
-                <label>Position X<input name="x" type="number" min={0} max={scene.width - 1} defaultValue={token.x} required /></label>
-                <label>Position Y<input name="y" type="number" min={0} max={scene.height - 1} defaultValue={token.y} required /></label>
+                <label>Position X<input name="x" type="number" min={0} max={scene.width - 1} defaultValue={token.x} disabled={Boolean(attacker)} required /></label>
+                <label>Position Y<input name="y" type="number" min={0} max={scene.height - 1} defaultValue={token.y} disabled={Boolean(attacker)} required /></label>
               </div>
-              <button className="button secondary" disabled={busy}>Token bewegen</button>
+              <button className="button secondary" disabled={busy || Boolean(attacker)}>Token bewegen</button>
             </form>}
             {token && scene.role === "DM" && <>
+              {token.kind === "monster" && token.hp && <form className="form-stack map-token-form"
+                key={`${token.id}/hp/${token.hp.current}/${token.hp.maximum}`} onSubmit={(event) => {
+                  event.preventDefault();
+                  const current = Number(new FormData(event.currentTarget).get("current"));
+                  void run("set_token_hp", { tokenId: token.id, current });
+                }}>
+                <label>Trefferpunkte<input type="number" name="current" min={0} max={token.hp.maximum} defaultValue={token.hp.current} required /></label>
+                <button className="button secondary" disabled={busy}>TP speichern</button>
+              </form>}
               <form className="form-stack map-token-form" key={token.id} onSubmit={(event) => void uploadPortrait(event, token)}>
                 <label>Tokenbild<input name="image" type="file" accept="image/png,image/jpeg,image/webp" required
                   aria-describedby="token-portrait-hint" /><small id="token-portrait-hint">PNG, JPEG oder WebP bis 12 MB. Das Bild gilt für diese Figur auf allen Karten.</small></label>
@@ -263,10 +347,15 @@ export function BattleMapPage({ campaignId, id, session }: { campaignId: string;
                 onClick={() => void run("remove_token", { tokenId: token.id })}>Token entfernen</button>
             </>}
           </section>
-          {scene.role === "DM" && <><TokenPicker campaignId={campaignId} run={run} busy={busy} />
+          {scene.role === "DM" && <>{token && <AttackProfiles key={token.id} token={token}
+            campaignId={campaignId} run={run} busy={busy} />}
+            <TokenPicker campaignId={campaignId} run={run} busy={busy} />
             <MapSettings scene={scene} run={run} busy={busy} /></>}
         </aside>
       </div>
+      {attacker && target && <AttackDialog key={`${attacker.id}/${target.id}`} scene={scene} attacker={attacker} target={target}
+        result={attackResult} failure={failure} busy={busy} onRoll={rollAttack} retry={uncertainAttack ? retryAttack : undefined}
+        onClose={endAttack} />}
     </>}
   </main>;
 }

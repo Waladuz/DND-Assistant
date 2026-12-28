@@ -15,6 +15,7 @@ from .models import (
     ItemDefinition, LegacyRow, SlotOverride, SpellDefinition,
 )
 from .rules import hp_in_range
+from .rulebooks import LEGACY
 
 MAPPING_VERSION = 1
 ABILITIES = ("strength", "dexterity", "constitution", "intelligence", "wisdom", "charisma")
@@ -26,6 +27,11 @@ SKILLS = {
     "sleight_of_hand": "sleight", "stealth": "stealth", "survival": "survival",
 }
 ITEM_CATEGORIES = {"armor", "weapon", "replenishable", "tool"}
+WEAPON_COMBAT_FIELDS = {
+    "damage": "wep_dam_dice", "mode": "wep_type", "finesse": "wep_prop_finesse",
+    "reach": "wep_prop_reach", "range": "wep_range_min", "thrown": "wep_range_thrown",
+}
+SPELL_COMBAT_FIELDS = {"attack": "Attack", "effect": "Damage/Effect"}
 COIN_RATES = {188: 1, 189: 10, 190: 100}
 SLOT_FIELDS = tuple(f"level_{level}" for level in range(1, 10))
 REQUIRED_FIELDS = {
@@ -146,6 +152,10 @@ def map_characters(plan: Plan, campaign_id: UUID) -> dict[int, UUID]:
     return result
 
 
+def combat_data(row: SourceRow, fields: dict[str, str]) -> dict:
+    return {name: encode_cell(row.values[column]) for name, column in fields.items() if row.values.get(column) is not None}
+
+
 def map_item_definitions(plan: Plan, campaign_id: UUID) -> dict[int, tuple[UUID, str]]:
     result = {}
     item_rows = plan.snapshot.tables["items"]
@@ -168,7 +178,8 @@ def map_item_definitions(plan: Plan, campaign_id: UUID) -> dict[int, tuple[UUID,
             value = row.values.get(column)
             if value is not None and not isinstance(value, (int, float)):
                 row.issues[code] = "warning"
-        target = plan.map_row(row, ItemDefinition, id=uuid4(), campaign_id=campaign_id, name=name, category=category)
+        target = plan.map_row(row, ItemDefinition, id=uuid4(), campaign_id=campaign_id, name=name, category=category,
+                              combat_data=combat_data(row, WEAPON_COMBAT_FIELDS) if category == "weapon" else None)
         result[key] = (target, category)
     return result
 
@@ -186,6 +197,7 @@ def map_spell_definitions(plan: Plan, campaign_id: UUID) -> dict[int, UUID]:
             school=readable_text(row, "School"), casting_time=readable_text(row, "Casting Time"),
             range_text=readable_text(row, "Range"), duration=readable_text(row, "Duration"),
             description=readable_text(row, "Details"),
+            combat_data=combat_data(row, SPELL_COMBAT_FIELDS),
         )
     return result
 
@@ -301,6 +313,8 @@ def activate_import(db: Session, snapshot: Snapshot, slug: str, media_root: Path
         if prior.source_sha256 == snapshot.sha256 and prior.mapping_version == MAPPING_VERSION:
             return {**prior.report, "runId": str(prior.id), "status": "already_imported"}
         raise ImportFailure("Diese Kampagne hat bereits einen Import. Wähle eine separate TEST-Kampagne.")
+    if campaign.ruleset_code != LEGACY:
+        raise ImportFailure("Der SQLite-Snapshot braucht eine Zielkampagne mit dem Regelpaket Legacy.")
     plan = plan_import(snapshot, campaign.id, media_root)
     report = plan.report()
     run_id = uuid4()

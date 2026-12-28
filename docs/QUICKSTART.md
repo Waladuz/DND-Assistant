@@ -1,6 +1,6 @@
 # DND-Assistant – Projektüberblick und Kurzanleitung
 
-Die Web-App unterstützt Kampagnen, Charaktere, Begegnungen, Journal und interaktive Battle Maps. Der Stand umfasst Release 0.4 einschließlich Tokenporträts. **Legacy TEST** enthält die bereits übernommenen Inhalte aus der Desktop-Anwendung.
+Die Web-App unterstützt Kampagnen, Charaktere, Begegnungen, Journal und interaktive Battle Maps mit Tokenporträts. Die ersten Funktionen für Release 0.5 sind Regelversionen und Stufenaufstiege. **Legacy TEST** enthält die bereits übernommenen Inhalte aus der Desktop-Anwendung.
 
 ## Web-App öffnen
 
@@ -15,15 +15,15 @@ Falls die vorbereitete TEST-Umgebung nach einem Rechnerneustart noch nicht läuf
 
 ## Eine neue Kampagne starten
 
-1. Melde dich mit dem **Betriebskonto (ADMIN)** an. Öffne **Deine Kampagnen → Neue Kampagne**, gib den Kampagnennamen ein und klicke **Kampagne anlegen**. Die App öffnet das **DM-Dashboard** und trägt dein Konto als Spielleitung (DM) ein.
-2. Öffne **Gruppe → Charakter oder NSC anlegen**. Wähle **Spielercharakter** oder **NSC** und erfasse Name, Klasse, Spezies, Stufe, maximale Trefferpunkte (TP), Rüstungsklasse und Attribute.
+1. Melde dich mit dem **Betriebskonto (ADMIN)** an. Öffne **Deine Kampagnen → Neue Kampagne**, gib den Kampagnennamen ein, wähle die Regelversion und klicke **Kampagne anlegen**. Die App öffnet das **DM-Dashboard** und trägt dein Konto als Spielleitung (DM) ein.
+2. Öffne **Gruppe → Charakter oder NSC anlegen**. Wähle **Spielercharakter** oder **NSC** und erfasse Name, Klasse, Spezies, Stufe, maximale Trefferpunkte (TP), Rüstungsklasse und Attribute. Bei Spielern in SRD-Kampagnen steht die Subklasse ab ihrer Freischaltstufe zur Auswahl.
 3. Lege unter **Monster** die Gegner für die Runde an. Unter **Stammdaten → Gegenstände** kannst du Startausrüstung erfassen, die deine Gruppe anschließend aus dem Kampagnenkatalog anfragt.
 4. Öffne **Kampagne verwalten → Einladungen**. Wähle **Mitspielend** für Spielerinnen und Spieler oder **Gast** für Lesezugriff. Klicke **Einladung erstellen** und kopiere den vollständigen Link. Jede Einladung gilt 48 Stunden und kann einmal verwendet werden. Offene Links lassen sich widerrufen.
 5. Die eingeladene Person öffnet den Link und legt mit Anzeigename, Benutzername und eigenem Passwort ein Konto an. Hat sie bereits ein VTT-Konto, wählt sie **Mit vorhandenem Konto anmelden** und anschließend **Einladung annehmen**. Der Link der lokalen TEST-Instanz ist auf demselben Rechner erreichbar.
 6. Klicke als DM in **Kampagne verwalten** auf **Aktualisieren**. Setze unter **Charakterfreigaben** das Häkchen beim passenden Mitglied und Charakter. Der Bogen erscheint danach in dessen Kampagne. Zum Entziehen entfernst du das Häkchen wieder. Gäste können freigegebene Bögen, Karten und Journalthemen lesen.
 7. Lege für die erste Szene eine **Begegnung** an, lade bei Bedarf eine **Battle Map** hoch und gib sie frei. Die Gruppe findet die Karte auf der Kampagnenseite und aus dem Charakterbogen heraus.
 
-Die Browseranlage startet mit einer leeren Kampagne und dem Regelstand `legacy`. Für eine Runde mit übernommenen Charakteren, Katalogen und Karten verwende den Importablauf. [Kampagne mit Legacy-Daten](#kampagne-mit-legacy-daten)
+Die Browseranlage startet mit einer leeren Kampagne. Für eine Runde mit übernommenen Charakteren, Katalogen und Karten verwende den Importablauf mit dem Regelpaket Legacy. [Kampagne mit Legacy-Daten](#kampagne-mit-legacy-daten)
 
 ## Funktionen im Spiel
 
@@ -35,13 +35,20 @@ Die Browseranlage startet mit einer leeren Kampagne und dem Regelstand `legacy`.
 | --- | --- |
 | **Übersicht** | Lies Attribute, Modifikatoren, Fertigkeiten, Rettungswürfe, Basis-Rüstungsklasse und Initiative ab. Mit **Trefferpunkte ändern** kannst du den aktuellen TP-Wert korrigieren. |
 | **Inventar** | Öffne **Stapel ändern**, wähle Menge und eine verfügbare Aktion wie **Ausrüsten**, **Ablegen**, **Verbrauchen** oder **Entfernen**. Suche für neue Gegenstände unter **Gegenstand anfragen** im Katalog. Die Spielleitung entscheidet unter **Kampagne verwalten → Offene Gegenstandsanfragen**. Freigegebene Gegenstände erscheinen im Inventar. |
-| **Zauber** | Klappe zugeordnete Zauber für ihre Details auf. Die Zuordnungen stammen aus dem Legacy-Import. Bei **Zauberplätze** verbraucht **−** einen Platz des Grads, **+** korrigiert den Verbrauch. Als DM kannst du über **Platzlimits bearbeiten** die Höchstwerte setzen und mit **Klassenwerte verwenden** zurücksetzen. |
-| **Aktionen** | Setze temporäre TP, wende Schaden an und füge Zustände hinzu oder entferne sie. Würfle beispielsweise `1d20+3`. Bei **Kurze Rast** kannst du verfügbare Trefferwürfel einsetzen, sofern Klasse und Konstitution hinterlegt sind. Bei mindestens 1 TP kannst du **Lange Rast ausführen**. Sie füllt TP und Zauberplätze, setzt temporäre TP zurück und gibt verbrauchte Trefferwürfel anteilig zurück. |
+| **Zauber** | Öffne zugeordnete Zauber für ihre Details oder suche weitere Zauber im **Zauberkatalog**. Die Spielleitung kann gefundene Zauber zuordnen. Bei **Zauberplätze** verbraucht **−** einen Platz des Grads, **+** korrigiert den Verbrauch. Als DM kannst du über **Platzlimits bearbeiten** die Höchstwerte setzen und mit **Klassenwerte verwenden** zurücksetzen. |
+| **Aktionen** | Setze temporäre TP, wende Schaden an und füge Zustände hinzu oder entferne sie. Würfle beispielsweise `1d20+3`. Bei **Kurze Rast** kannst du verfügbare Trefferwürfel einsetzen, sofern Klasse und Konstitution hinterlegt sind. Bei mindestens 1 TP kannst du **Lange Rast ausführen**. Sie füllt TP und Zauberplätze, setzt temporäre TP zurück und gibt Trefferwürfel nach dem Regelstand der Kampagne zurück. |
 | **Verlauf** | Sieh nach, wer wann TP, Ausrüstung, Zauberplätze und Zustände geändert sowie gewürfelt oder gerastet hat. Bei einer Konfliktmeldung aus einem anderen Tab prüfe vor dem Speichern den aktuellen Stand. |
+| **Stufenaufstieg** | Wähle den TP-Wert und gegebenenfalls die Subklasse. In 2024-Kampagnen sehen Mitspielende in der Vorschau auch neue Fähigkeiten und können passende Attributsverbesserungen auswählen. Die Spielleitung kann den Aufstieg speichern und als letzte Charakteränderung zurücknehmen. [Regelversionen](RULES.md#stufenaufstieg-verwenden) |
+| **Fähigkeiten** | Im Charakterbogen einer 2024-Kampagne findest du die auf deiner Stufe freigeschalteten Klassen- und Subklassenfähigkeiten mit Kurzbeschreibungen. |
+| **Werte bearbeiten** | Als Spielleitung kannst du Klasse, Subklasse, Spezies, Klassenfertigkeiten und die Statuswerte des Bogens gemeinsam speichern. Leere Bonusfelder verwenden den Attributsmodifikator und gegebenenfalls den Übungsbonus. Ein eingetragener Wert setzt den Gesamtbonus. Wenn du das TP-Maximum unter die aktuellen TP senkst, werden unveränderte aktuelle TP auf das neue Maximum begrenzt. Die Änderung erscheint im Verlauf. |
+
+Die Auswahl enthält die Klassen und Spezies des jeweiligen Grundregelwerks, den Artificer und weitere Spezies aus offiziellen Zusatzbüchern. Unter **Eigene Spezies** kannst du Kampagnenoptionen ergänzen. Fertigkeitsübungen wählst du aus der Liste der Klasse. Übung in Rettungswürfen folgt der Klasse. [Klassen und Übung](https://www.dndbeyond.com/sources/dnd/br-2024/character-classes) · [Spezies 2024](https://www.dndbeyond.com/posts/1783-the-10-species-in-the-2024-players-handbook) · [Völker 2014](https://www.dndbeyond.com/sources/dnd/basic-rules-2014/races) · [Artificer](https://www.dndbeyond.com/sources/dnd/efota)
 
 ### Spielleitung und Begegnungen
 
-- **DM-Dashboard → Gruppe** öffnet die Charaktere und NSCs. Unter **Kampagne** kannst du den Kampagnennamen ändern. **Kampagne verwalten** führt zu Einladungen, Freigaben und Gegenstandsanfragen.
+- **Charaktere → Charakter anlegen** auf der Kampagnenseite öffnet das Formular für einen Spielercharakter oder NSC. Gib die Startwerte ein und speichere. Der neue Bogen öffnet sich direkt. Unter **Kampagne verwalten → Charakterfreigaben** gibst du ihn dem passenden Mitglied frei.
+- **Charakterbogen → Werte bearbeiten → Figur verwalten** bietet **Deaktivieren** und **Charakter löschen**. Deaktivierte Figuren verschwinden für Spieler aus der Kampagne und von der Battle Map. Ihre Einträge und Freigaben bleiben erhalten. Öffne sie unter **DM-Dashboard → Gruppe**, um sie zu reaktivieren. Dauerhaft löschen kannst du Figuren ohne Import-, Begegnungs-, Karten- oder Journalbezug nach einer zweiten Bestätigung.
+- **DM-Dashboard → Gruppe** öffnet die Charaktere und NSCs. Unter **Kampagne** kannst du den Namen und nach einer Vorschau die Regelversion ändern. Das Betriebskonto kann Zauber und Gegenstände aus dieser Kampagne für alle Kampagnen freigeben. **Kampagne verwalten** führt zu Einladungen, Freigaben und Gegenstandsanfragen. [Regeln und Katalogfreigabe](RULES.md)
 - **DM-Dashboard → Monster** pflegt Monsterwerte, Notizen und Aktionen. **Stammdaten → Gegenstände** bzw. **Zauber** öffnet den jeweiligen Kampagnenkatalog. Suche nach Namen, wähle einen Treffer zur Bearbeitung oder lege einen neuen Eintrag an. In langen Trefferlisten kannst du im Ergebnisbereich scrollen.
 - **DM-Dashboard → Begegnungen → Neue Begegnung** legt einen Entwurf an. Füge Charaktere, NSCs und eine oder mehrere Instanzen eines Monsters hinzu. Entferne bei Bedarf Beteiligte aus dem Entwurf. Setze die Initiative von Hand oder nutze **Fehlende Initiative würfeln**. Sobald alle Werte gesetzt sind, klicke **Begegnung starten**.
 - **Nächster Zug** wechselt zum nächsten Beteiligten und nach dem letzten zur nächsten Runde. Du kannst im Kampf die TP jeder Monsterinstanz separat speichern und ihre **Monsteraktionen** öffnen. Charakter-TP bearbeitest du über den verlinkten Bogen. Schließe den Kampf über **Begegnung beenden** und **Ende bestätigen** ab.
@@ -52,6 +59,15 @@ Die Browseranlage startet mit einer leeren Kampagne und dem Regelstand `legacy`.
 2. Platziere weitere Figuren über **Token hinzufügen**. Ziehe einen Token oder setze seine Koordinaten unter **Tokens**. Dort kannst du ihn auch wieder entfernen. Nutze die Zoomtasten oder das Mausrad für den Maßstab, ziehe eine freie Fläche zum Verschieben und klicke **Ganze Karte anzeigen** zum Einpassen. Unter **Karteneinstellungen** legst du Rastergröße, Ursprung, Anzeige und Ausrichtung am Raster fest.
 3. Wähle unter **Tokens** eine Figur aus. Lade bei **Tokenbild** ein Porträt hoch oder ersetze es. Das Bild gilt für dieselbe Figur auf allen Karten der Kampagne. Steht kein Bild zur Verfügung, erscheinen Initialen.
 4. Klicke **Karte freigeben**. Die Karte erscheint bei den Kampagnenmitgliedern. Mitspielende können Tokens der ihnen freigegebenen Charaktere bewegen. **Live verbunden** zeigt die aktive Synchronisierung an. Gespeicherte Tokenpositionen erscheinen beim erneuten Öffnen. Mit **Freigabe aufheben** stellst du die Karte wieder auf privat.
+
+### Auf der Karte angreifen
+
+1. Wähle deinen Token auf der Karte oder in der Liste **Tokens**. Ziehe ihn bei Bedarf in Reichweite.
+2. Klicke **Angriff starten**. Wähle den markierten Gegner auf der Karte oder im Feld **Angriffsziel**. Mitspielende verwenden ihre freigegebenen Charaktere gegen Monster. Die Spielleitung kann mit jedem Token andere Figuren auf der Karte angreifen.
+3. Wähle im Fenster eine ausgerüstete Waffe, einen zugeordneten Zauber oder eine hinterlegte Fähigkeit. Bei langen Listen hilft **Angriffe anzeigen**. Angriffe außerhalb ihrer Reichweite sind ausgegraut. Waagerechte, senkrechte und diagonale Schritte zählen je ein Rasterfeld.
+4. Trage bei Bedarf **Zusatzschaden (optional)** ein und klicke **Angriff würfeln**. Der feste Zusatzschaden zählt bei einem Treffer einmal. Die Karte aktualisiert die TP live und verbraucht bei Charakteren zuerst temporäre TP. Monster aus einer Begegnung verwenden die TP ihrer Instanz im Tracker. Frei platzierte Monster haben eigene TP pro Token.
+5. Ausgerüstete Legacy-Waffen mit Würfelwerten erhalten einen Vorschlag aus dem passenden Attributsmodifikator und dem Übungsbonus. Ein verknüpftes DM-Profil ersetzt diesen Vorschlag. **Fire Bolt** berechnet Trefferbonus und Schadenswürfel anhand der Charakterwerte. Verwende bei anderen Schadenszaubern mit **Manuelle Auswertung** die am Spieltisch ermittelten Werte. Rettungswürfe, Flächeneffekte und Zauberplatzverbrauch führst du am Spieltisch. [Waffenregeln](https://www.dndbeyond.com/sources/dnd/br-2024/equipment/) · [Fire Bolt](https://www.dndbeyond.com/spells/2618890-fire-bolt)
+6. Wähle als Spielleitung bei einem beliebigen Token **Freier Angriff**. Du kannst einen Angriffsbonus und Schadenswürfel eingeben oder den ermittelten Schaden direkt anwenden. Unter **Angriffe für … → Angriff hinzufügen** speicherst du wiederkehrende Angriffe für die Figur. Monster-TP lassen sich im Token-Panel korrigieren.
 
 ### Journal und Sitzungsnotizen
 
@@ -65,6 +81,9 @@ Die Browseranlage startet mit einer leeren Kampagne und dem Regelstand `legacy`.
 | **0.2** | Inventar- und Ausrüstungsaktionen, Gegenstandsfreigaben, Zauberplätze, Würfel, Rasten, Zustände, Historie, Journal und Sitzungsnotizen. |
 | **0.3** | DM-Dashboard, Schnellanlage von Charakteren und NSCs, Kampagnen- und Katalogpflege, Begegnungen mit separaten Monsterinstanzen und Initiative. |
 | **0.4** | Interaktive Karten mit Raster, Zoom, gespeicherten Tokenpositionen, Freigabe und Echtzeitsynchronisierung. Tokenporträts aus Legacy-Bildern und Uploads. |
+| **0.5, erster Schritt** | Feste Regelversion pro Kampagne und Einzelklassen-Stufenaufstieg mit Vorschau, Subklassenwahl und Rücknahme. |
+| **0.5, Stufenaufstieg 2024** | Klassen- und Subklassenfähigkeiten in Vorschau und Charakterbogen, Vorschau für Mitspielende und regelgeprüfte Attributsverbesserungen. |
+| **0.5, Kartenkampf** | Zielwahl, hinterlegte Waffen-, Zauber- und Fähigkeitsangriffe, Treffer- und Schadenswürfe sowie synchronisierte Trefferpunkte. |
 
 - **Browser** nutzt React und TypeScript, gebaut mit Vite. PixiJS zeichnet Karten und Tokens.
 - **Server** nutzt Python und Flask als modularen Monolithen. Flask liefert die Web-App und die HTTP-API aus. Flask-SocketIO unter gevent meldet Kartenänderungen. Zugriffsprüfungen und Schreibvorgänge laufen serverseitig. Revisionen erkennen konkurrierende Änderungen. `vtt/rules.py` enthält die bisherigen Legacy-Regeln für Würfe, Trefferwürfel und Standard-Zauberplätze.

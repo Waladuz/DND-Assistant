@@ -123,6 +123,21 @@ function SelectedRecord({ path, id, kind, session, saved }: {
   const { data, error, reload, setData } = useResource<LibraryRecord>(`${path}/${id}`);
   if (error) return <Alert>{error}</Alert>;
   if (!data) return <Loading />;
+  if (data.fromSharedCatalog) return <section className="panel form-stack">
+    <h2 className="section-title">{data.name}</h2>
+    <p className="source-note">Gemeinsamer Katalog</p>
+    {kind === "items" && data.category && <p>{categories[data.category as keyof typeof categories]}</p>}
+    {kind === "spells" && <>
+      <dl className="stat-rows">
+        <div><dt>Grad</dt><dd>{data.level}</dd></div>
+        <div><dt>Schule</dt><dd>{data.school ?? "–"}</dd></div>
+        <div><dt>Wirkzeit</dt><dd>{data.castingTime ?? "–"}</dd></div>
+        <div><dt>Reichweite</dt><dd>{data.range ?? "–"}</dd></div>
+        <div><dt>Dauer</dt><dd>{data.duration ?? "–"}</dd></div>
+      </dl>
+      {data.description && <p className="spell-content">{data.description}</p>}
+    </>}
+  </section>;
   return <LibraryEditor key={data.revision} data={data} path={path} kind={kind} session={session}
     reload={reload} saved={(item) => { setData(item); saved(item); }} />;
 }
@@ -161,7 +176,9 @@ export function DmLibrary({ path, kind, session }: { path: string; kind: Library
           <ul className="dm-list">
             {data.map((item) => <li key={item.id}>
               <button type="button" className="button secondary" aria-pressed={selected === item.id}
-                onClick={() => { setNotice(""); setSelected(item.id); }}>{item.name}</button>
+                onClick={() => { setNotice(""); setSelected(item.id); }}>
+                {item.name}{item.fromSharedCatalog && <small className="source-note">Gemeinsam</small>}
+              </button>
             </li>)}
           </ul>
         </div>

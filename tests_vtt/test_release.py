@@ -26,7 +26,8 @@ from vtt.identity import create_user, digest, now
 from vtt.legacy_import import activate_import
 from vtt.legacy_snapshot import ImportFailure, fingerprint, read_snapshot
 from vtt.models import (
-    Campaign, Character, HpChange, ImportIssue, ImportRun, Invitation, LegacyRow, Membership, Role, User,
+    Campaign, CampaignRulesetChange, Character, CharacterSpell, CharacterStat, HpChange, ImportIssue, ImportRun,
+    Invitation, ItemDefinition, LegacyRow, Membership, Role, SpellDefinition, User,
 )
 
 ORIGIN = "http://127.0.0.1:8080"
@@ -121,6 +122,350 @@ class ReleaseTests(unittest.TestCase):
             "operationId": str(operation or uuid4()),
         })
 
+    def test_dm_creates_a_player_character_and_edits_stats_atomically(self):
+        player, joined = self.redeem(self.invite()["token"])
+        player_csrf = joined.json["csrfToken"]
+        create = {"id": str(uuid4()), "name": "Werteprobe", "kind": "pc", "className": "Fighter", "species": "Elf",
+                  "level": 1, "hpMax": 14, "armorClass": 12, "initiative": 4, "speed": 35, "experience": 20,
+                  "classSkills": ["athletics"],
+                  "abilities": {code: 10 for code in ("strength", "dexterity", "constitution", "intelligence", "wisdom", "charisma")}}
+        path = self.path + "/characters"
+        self.assertEqual(self.call(player, "POST", path, csrf=player_csrf, json=create).status_code, 403)
+        created = self.call(self.dm_browser, "POST", path, csrf=self.dm_csrf, json=create)
+        self.assertEqual((created.status_code, created.json["id"]), (201, create["id"]))
+        sheet_path = path + "/" + create["id"]
+        original = self.call(self.dm_browser, "GET", sheet_path).json
+        self.assertEqual((original["initiative"], original["speed"], original["experience"]), (4, 35, 20))
+        self.assertEqual(original["skills"]["athletics"], 2)
+        self.assertEqual(original["skills"]["acrobatics"], 0)
+        self.assertEqual(original["savingThrows"]["constitution"], 2)
+        self.assertEqual(self.call(player, "GET", sheet_path).status_code, 404)
+        self.assertEqual(self.call(self.dm_browser, "PUT", f"{sheet_path}/access/{joined.json['user']['id']}",
+                                   csrf=self.dm_csrf, json={"allowed": True}).status_code, 204)
+
+        changes = {"hpMax": 10, "tempHp": 3, "baseAc": 16, "initiative": -1, "speed": 30, "experience": 55,
+                   "abilities": {"strength": 16, "charisma": None}, "skills": {"athletics": 5},
+                   "savingThrows": {"strength": 4}, "conditions": ["prone"]}
+        op = str(uuid4())
+
+        def save(data, revision=0, operation=op, browser=self.dm_browser, csrf=self.dm_csrf):
+            return self.call(browser, "POST", sheet_path + "/actions", csrf=csrf, json={
+                "action": "edit_stats", "payload": {"changes": data}, "expectedRevision": revision, "operationId": operation,
+            })
+
+        self.assertEqual(save(changes, browser=player, csrf=player_csrf).status_code, 403)
+        self.assertEqual(save({**changes, "hpCurrent": 11}).status_code, 422)
+        self.assertEqual(save({**changes, "skills": {"unknown_skill": 5}}).status_code, 422)
+        self.assertEqual(self.call(self.dm_browser, "GET", sheet_path).json, original)
+        saved = save(changes)
+        self.assertEqual(saved.status_code, 200, saved.json)
+        self.assertEqual(saved.json["changes"]["hpCurrent"], {"previous": 14, "current": 10})
+        self.assertEqual(save(changes).json, saved.json)
+        self.assertEqual(save({**changes, "tempHp": 5}).status_code, 409)
+        self.assertEqual(save({"tempHp": 4}, operation=str(uuid4())).status_code, 409)
+
+        updated = self.call(player, "GET", sheet_path).json
+        self.assertEqual(updated["hp"], {"current": 10, "maximum": 10, "revision": 1})
+        self.assertEqual(updated["abilities"]["strength"], {"score": 16, "modifier": 3})
+        self.assertNotIn("charisma", updated["abilities"])
+        self.assertEqual(updated["skills"]["athletics"], 5)
+        self.assertEqual(updated["savingThrows"]["strength"], 4)
+        self.assertEqual((updated["baseAc"], updated["initiative"], updated["speed"], updated["experience"]), (16, -1, 30, 55))
+        self.assertEqual((updated["play"]["tempHp"], updated["play"]["conditions"]), (3, ["prone"]))
+        self.assertEqual(len(updated["play"]["history"]), 1)
+        self.assertIn("14/14 → 10/10", updated["play"]["history"][0]["summary"])
+        change_origin = {"className": "wizard", "species": "Goliath", "classSkills": ["arcana"]}
+        self.assertEqual(save({**change_origin, "classSkills": ["survival"]}, 1, str(uuid4())).status_code, 422)
+        self.assertEqual(save(change_origin, 1, str(uuid4())).status_code, 200)
+        adopted = self.call(player, "GET", sheet_path).json
+        self.assertEqual((adopted["className"], adopted["species"]), ("Magier", "Goliath"))
+        self.assertEqual((adopted["skills"]["arcana"], adopted["skills"]["athletics"]), (2, 5))
+        self.assertEqual(adopted["savingThrows"]["wisdom"], 2)
+        self.assertEqual(save({"skills": {"athletics": None}}, 2, str(uuid4())).status_code, 200)
+        self.assertEqual(self.call(player, "GET", sheet_path).json["skills"]["athletics"], 3)
+        self.assertEqual(self.call(player, "DELETE", sheet_path, csrf=player_csrf,
+                                   json={"expectedRevision": 3}).status_code, 403)
+        self.assertEqual(self.call(self.dm_browser, "DELETE", sheet_path, csrf=self.dm_csrf,
+                                   json={"expectedRevision": 2}).status_code, 409)
+        for _ in range(2):
+            self.assertEqual(self.call(self.dm_browser, "DELETE", sheet_path, csrf=self.dm_csrf,
+                                       json={"expectedRevision": 3}).status_code, 204)
+        self.assertEqual(self.call(self.dm_browser, "GET", sheet_path).status_code, 404)
+
+    def test_deactivated_character_hides_its_map_token_and_keeps_grants(self):
+        path = self.combat_map()
+        player, joined = self.redeem(self.invite()["token"])
+        player_csrf = joined.json["csrfToken"]
+        self.grant(joined.json["user"]["id"])
+        added = self.map_action(path, "add_token", {"kind": "character", "subjectId": str(self.character.id)}, 0)
+        self.assertEqual(added.status_code, 200, added.json)
+        token = added.json["tokens"][0]
+        settings = {"name": "Kampfprobe", "cellWidth": 40, "cellHeight": 40, "originX": 0, "originY": 0,
+                    "gridVisible": True, "snap": True, "published": True}
+        self.assertEqual(self.map_action(path, "settings", settings, 1).status_code, 200)
+        self.assertTrue(self.call(player, "GET", path).json["tokens"][0]["canMove"])
+        self.assertEqual(self.action(player, player_csrf, "set_active", {"active": False}, 0).status_code, 403)
+        self.assertEqual(self.action(self.dm_browser, self.dm_csrf, "set_active", {"active": False}, 0).status_code, 200)
+        self.assertEqual(self.call(player, "GET", self.sheet).status_code, 404)
+        self.assertFalse(self.call(player, "GET", self.path).json["characters"])
+        self.assertEqual(self.call(player, "GET", path).json["tokens"], [])
+        self.assertEqual(self.map_action(path, "move", {"tokenId": token["id"], "x": 80, "y": 80}, 0,
+                                         browser=player, csrf=player_csrf).status_code, 404)
+        dm_token = self.call(self.dm_browser, "GET", path).json["tokens"][0]
+        self.assertEqual((dm_token["active"], dm_token["canMove"]), (False, False))
+        self.assertEqual(self.call(self.dm_browser, "DELETE", self.sheet, csrf=self.dm_csrf,
+                                   json={"expectedRevision": 1}).json["error"]["code"], "character_in_use")
+        self.assertEqual(self.action(self.dm_browser, self.dm_csrf, "set_active", {"active": True}, 1).status_code, 200)
+        again = self.call(player, "GET", path).json["tokens"][0]
+        self.assertEqual((again["id"], again["x"], again["y"], again["canMove"]), (token["id"], token["x"], token["y"], True))
+
+    def combat_map(self, encounter_id=None):
+        map_id = str(uuid4())
+        image = BytesIO()
+        Image.new("RGB", (240, 240), "black").save(image, format="PNG")
+        image.seek(0)
+        data = {"id": map_id, "name": "Kampfprobe", "image": (image, "test.png")}
+        if encounter_id is not None:
+            data["encounterId"] = encounter_id
+        response = self.call(self.dm_browser, "POST", self.path + "/maps", csrf=self.dm_csrf, data=data)
+        self.assertEqual(response.status_code, 201)
+        return f"{self.path}/maps/{map_id}"
+
+    def map_action(self, path, action, payload, revision, *, browser=None, csrf=None, operation=None):
+        return self.call(browser or self.dm_browser, "POST", path + "/commands", csrf=csrf or self.dm_csrf, json={
+            "action": action, "payload": payload, "expectedRevision": revision,
+            "operationId": str(operation or uuid4()),
+        })
+
+    def test_map_attacks_validate_target_range_and_equipment_and_are_idempotent(self):
+        path = self.combat_map()
+        player, joined = self.redeem(self.invite()["token"])
+        csrf = joined.json["csrfToken"]
+        user_id = joined.json["user"]["id"]
+        guest, guest_joined = self.redeem(self.invite("SPECTATOR")["token"], "guest")
+        monster = self.call(self.dm_browser, "GET", self.path + "/dm/library/monsters").json[0]
+        for revision, (kind, subject) in enumerate((
+            ("character", str(self.character.id)), ("monster", monster["id"]), ("monster", monster["id"]),
+        )):
+            response = self.map_action(path, "add_token", {"kind": kind, "subjectId": subject}, revision)
+            self.assertEqual(response.status_code, 200)
+        hero = next(token for token in response.json["tokens"] if token["kind"] == "character")
+        first, second = sorted((token for token in response.json["tokens"] if token["kind"] == "monster"),
+                               key=lambda token: token["x"])
+        sheet = self.call(self.dm_browser, "GET", self.sheet).json
+        weapon = next(item for item in sheet["items"] if item["category"] == "weapon")
+        profile = {"tokenId": hero["id"], "profileId": None, "profileRevision": None, "kind": "weapon",
+                   "name": "Stabhieb", "attackBonus": 13, "damage": "1d4+1", "rangeCells": 1,
+                   "itemId": weapon["itemId"], "spellId": None}
+        saved = self.map_action(path, "save_attack_profile", profile, 3)
+        self.assertEqual(saved.status_code, 200, saved.json)
+        attack = next(option for token in saved.json["tokens"] for option in token["attacks"] if option["id"] != "unarmed")
+        inputs = {"tokenId": hero["id"], "targetId": first["id"], "profileId": attack["id"], "profileRevision": 0}
+        as_player = {"browser": player, "csrf": csrf}
+        settings = {"name": "Kampfprobe", "cellWidth": 40, "cellHeight": 40, "originX": 0, "originY": 0,
+                    "gridVisible": True, "snap": True, "published": True}
+        self.assertEqual(self.map_action(path, "settings", settings, 4).status_code, 200)
+        self.assertEqual(self.map_action(path, "attack", inputs, 5, **as_player).status_code, 403)
+        self.grant(user_id)
+        self.assertEqual(self.map_action(path, "attack", inputs, 5, browser=guest,
+                                         csrf=guest_joined.json["csrfToken"]).status_code, 403)
+        self.assertEqual(self.map_action(path, "save_attack_profile", profile, 5, **as_player).status_code, 403)
+        self.assertEqual(self.map_action(path, "attack", {**inputs, "tokenId": first["id"]}, 5, **as_player).status_code, 403)
+        self.assertEqual(self.map_action(path, "attack", {**inputs, "targetId": hero["id"]}, 5, **as_player).status_code, 403)
+        self.assertEqual(self.map_action(path, "attack", {**inputs, "damage": 9999}, 5, **as_player).status_code, 422)
+        self.assertEqual(self.map_action(path, "attack", {**inputs, "targetId": second["id"]}, 5, **as_player).status_code, 422)
+        self.assertEqual(self.map_action(path, "attack", {**inputs, "targetId": str(uuid4())}, 5, **as_player).status_code, 404)
+
+        with patch("vtt.rules.roll_die", return_value=1) as die:
+            miss = self.map_action(path, "attack", inputs, 5, **as_player)
+        self.assertEqual(miss.status_code, 200, miss.json)
+        self.assertEqual(miss.json["attack"]["outcome"], "miss")
+        self.assertIsNone(miss.json["attack"]["damage"])
+        die.assert_called_once_with(20)
+
+        operation = uuid4()
+        barrier = Barrier(2)
+        session_cookie = player.get_cookie("vtt_session", domain="127.0.0.1")
+
+        def attack_from_tab(_):
+            tab = self.app.test_client()
+            tab.set_cookie("vtt_session", session_cookie.value, domain="127.0.0.1")
+            barrier.wait(timeout=5)
+            return self.map_action(path, "attack", inputs, 6, browser=tab, csrf=csrf, operation=operation)
+
+        with patch("vtt.rules.roll_die", side_effect=[20, 2, 3]) as die, ThreadPoolExecutor(max_workers=2) as pool:
+            hits = list(pool.map(attack_from_tab, range(2)))
+        self.assertEqual([hit.status_code for hit in hits], [200, 200])
+        self.assertEqual(die.call_count, 3)
+        self.assertEqual(hits[0].json, hits[1].json)
+        receipt = hits[0].json["attack"]
+        self.assertEqual(receipt["outcome"], "critical")
+        self.assertEqual(receipt["damage"], {"expression": "1d4+1", "rolls": [2, 3], "modifier": 1, "total": 6})
+        self.assertNotIn("armorClass", receipt)
+        self.assertIsNone(next(token for token in hits[0].json["tokens"] if token["id"] == first["id"])["hp"])
+        state = self.call(self.dm_browser, "GET", path).json
+        health = {token["id"]: token["hp"]["current"] for token in state["tokens"]}
+        self.assertEqual(health[first["id"]], max(0, first["hp"]["current"] - 6))
+        self.assertEqual(health[second["id"]], second["hp"]["current"])
+        self.assertEqual(self.map_action(path, "attack", {**inputs, "targetId": second["id"]}, 6,
+                                         operation=operation, **as_player).status_code, 409)
+
+        self.assertEqual(self.action(player, csrf, "unequip", {"stackId": weapon["id"], "quantity": 1},
+                                     sheet["hp"]["revision"]).status_code, 200)
+        self.assertEqual(self.map_action(path, "set_token_hp", {"tokenId": first["id"], "current": 3}, 7).status_code, 200)
+        self.assertEqual(self.map_action(path, "attack", inputs, 8, **as_player).status_code, 422)
+        self.grant(user_id, allowed=False)
+        self.assertEqual(self.map_action(path, "attack", inputs, 6, operation=operation, **as_player).status_code, 403)
+        spell = {**profile, "kind": "spell", "name": sheet["spells"][0]["name"], "itemId": None,
+                 "damage": "9", "rangeCells": 3, "spellId": sheet["spells"][0]["id"]}
+        self.assertEqual(self.map_action(path, "save_attack_profile", {**spell, "spellId": str(uuid4())}, 8).status_code, 422)
+        saved = self.map_action(path, "save_attack_profile", spell, 8)
+        self.assertEqual(saved.status_code, 200, saved.json)
+        spell_id = next(option["id"] for token in saved.json["tokens"] for option in token["attacks"] if option["kind"] == "spell")
+        self.grant(user_id)
+        with patch("vtt.rules.roll_die", return_value=15):
+            spell_hit = self.map_action(path, "attack", {**inputs, "profileId": spell_id}, 9, **as_player)
+        self.assertEqual(spell_hit.status_code, 200, spell_hit.json)
+        self.assertTrue(spell_hit.json["attack"]["targetDefeated"])
+
+    def test_dm_map_attack_updates_character_sheet_and_shared_encounter_health(self):
+        monster = self.call(self.dm_browser, "GET", self.path + "/dm/library/monsters").json[0]
+        encounter_id = str(uuid4())
+        encounter_path = f"{self.path}/encounters/{encounter_id}"
+        self.assertEqual(self.call(self.dm_browser, "POST", self.path + "/encounters", csrf=self.dm_csrf,
+                                   json={"id": encounter_id, "name": "Kampf im Moor"}).status_code, 201)
+
+        def encounter_action(action, payload, revision):
+            return self.call(self.dm_browser, "POST", encounter_path + "/commands", csrf=self.dm_csrf, json={
+                "action": action, "payload": payload, "expectedRevision": revision, "operationId": str(uuid4()),
+            })
+
+        for revision, (kind, subject, quantity) in enumerate((
+            ("character", str(self.character.id), 1), ("monster", monster["id"], 2),
+        )):
+            response = encounter_action("add", {"kind": kind, "subjectId": subject, "quantity": quantity}, revision)
+            self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.action(self.dm_browser, self.dm_csrf, "temp_hp", {"value": 4}, 0).status_code, 200)
+        path = self.combat_map(encounter_id)
+        replica = self.combat_map(encounter_id)
+        state = self.call(self.dm_browser, "GET", path).json
+        attacker, other_monster = [token for token in state["tokens"] if token["kind"] == "monster"]
+        hero = next(token for token in state["tokens"] if token["kind"] == "character")
+        profile = {"tokenId": attacker["id"], "profileId": None, "profileRevision": None, "kind": "ability",
+                   "name": "Hieb", "attackBonus": 5, "damage": "6", "rangeCells": 2, "itemId": None, "spellId": None}
+        saved = self.map_action(path, "save_attack_profile", profile, 0)
+        self.assertEqual(saved.status_code, 200, saved.json)
+        action_id = next(token["attacks"][0]["id"] for token in saved.json["tokens"] if token["id"] == attacker["id"])
+        inputs = {"tokenId": attacker["id"], "profileId": action_id, "profileRevision": 0, "targetId": hero["id"]}
+        with patch("vtt.rules.roll_die", return_value=8):
+            hit = self.map_action(path, "attack", inputs, 1)
+        self.assertEqual(hit.status_code, 200, hit.json)
+        self.assertEqual(hit.json["attack"]["hpLost"], 2)
+        self.assertEqual(hit.json["attack"]["tempHpLost"], 4)
+        sheet = self.call(self.dm_browser, "GET", self.sheet).json
+        self.assertEqual(sheet["hp"]["current"], 10)
+        self.assertEqual(sheet["play"]["tempHp"], 0)
+        self.assertIn("Hieb", sheet["play"]["history"][0]["summary"])
+
+        with patch("vtt.rules.roll_die", return_value=20):
+            hit = self.map_action(path, "attack", {**inputs, "targetId": other_monster["id"]}, 2)
+        self.assertEqual(hit.status_code, 200, hit.json)
+        self.assertEqual(hit.json["attack"]["damage"]["rolls"], [])
+        self.assertEqual(hit.json["attack"]["damage"]["total"], 6)
+        tracker = self.call(self.dm_browser, "GET", encounter_path).json
+        self.assertEqual(tracker["revision"], 3)
+        target = next(participant for participant in tracker["participants"] if participant["name"] == other_monster["name"])
+        expected = max(0, other_monster["hp"]["current"] - 6)
+        self.assertEqual(target["hpCurrent"], expected)
+        self.assertEqual(next(p["hpCurrent"] for p in tracker["participants"] if p["name"] == attacker["name"]),
+                         attacker["hp"]["current"])
+        other_tokens = self.call(self.dm_browser, "GET", replica).json["tokens"]
+        self.assertEqual(next(token["hp"]["current"] for token in other_tokens if token["name"] == target["name"]), expected)
+        self.assertEqual(encounter_action("remove", {"participantId": target["id"]}, 3).status_code, 200)
+        state = self.call(self.dm_browser, "GET", path).json
+        self.assertEqual(next(token["hp"]["current"] for token in state["tokens"] if token["id"] == other_monster["id"]), expected)
+        replica_state = self.call(self.dm_browser, "GET", replica).json
+        self.assertEqual(next(token["hp"]["current"] for token in replica_state["tokens"] if token["name"] == target["name"]), expected)
+        replica_attacker = next(token for token in replica_state["tokens"] if token["name"] == attacker["name"])
+        edited = self.map_action(replica, "save_attack_profile", {
+            **profile, "tokenId": replica_attacker["id"], "profileId": action_id, "profileRevision": 0, "rangeCells": 3,
+        }, replica_state["revision"])
+        self.assertEqual(edited.status_code, 200)
+        with patch("vtt.rules.roll_die") as die:
+            stale = self.map_action(path, "attack", inputs, state["revision"])
+        self.assertEqual(stale.status_code, 409)
+        die.assert_not_called()
+
+    def test_map_uses_imported_equipment_spell_options_and_validates_manual_damage(self):
+        with self.factory.begin() as db:
+            hero = db.get(Character, self.character.id)
+            hero.level = 6
+            db.add(CharacterStat(character_id=hero.id, kind="ability", code="wisdom", value=16))
+            for name, effect, attack in (("Fire Bolt", "Fire", "Ranged"), ("Testschutz", "Buff", None)):
+                spell = SpellDefinition(id=uuid4(), campaign_id=self.campaign.id, name=name, level=0,
+                                        range_text="120 ft", combat_data={"effect": effect, "attack": attack})
+                db.add(spell)
+                db.flush()
+                db.add(CharacterSpell(campaign_id=self.campaign.id, character_id=hero.id, spell_id=spell.id))
+        path = self.combat_map()
+        player, joined = self.redeem(self.invite()["token"])
+        self.grant(joined.json["user"]["id"])
+        as_player = {"browser": player, "csrf": joined.json["csrfToken"]}
+        monster = self.call(self.dm_browser, "GET", self.path + "/dm/library/monsters").json[0]
+        for revision, (kind, subject) in enumerate((("character", str(self.character.id)), ("monster", monster["id"]))):
+            self.assertEqual(self.map_action(path, "add_token", {"kind": kind, "subjectId": subject}, revision).status_code, 200)
+        settings = {"name": "Kampfprobe", "cellWidth": 40, "cellHeight": 40, "originX": 0, "originY": 0,
+                    "gridVisible": True, "snap": True, "published": True}
+        self.assertEqual(self.map_action(path, "settings", settings, 2).status_code, 200)
+        state = self.call(player, "GET", path).json
+        hero = next(token for token in state["tokens"] if token["kind"] == "character")
+        target = next(token for token in state["tokens"] if token["kind"] == "monster")
+        choices = {option["name"]: option for option in hero["attacks"]}
+        self.assertEqual((choices["Wanderstab"]["attackBonus"], choices["Wanderstab"]["damage"]), (2, "1d6-1"))
+        self.assertEqual((choices["Fire Bolt"]["attackBonus"], choices["Fire Bolt"]["damage"]), (6, "2d10"))
+        self.assertEqual(choices["Funkenspur"]["mode"], "manual")
+        self.assertEqual(choices["Testschutz"]["mode"], "effect")
+        self.assertNotIn("Freier Angriff", choices)
+        self.assertFalse(target["attacks"])
+        dm_state = self.call(self.dm_browser, "GET", path).json
+        dm_monster = next(token for token in dm_state["tokens"] if token["id"] == target["id"])
+        self.assertEqual({option["name"] for option in dm_monster["attacks"]}, {"Hieb", "Freier Angriff"})
+
+        payload = {"tokenId": hero["id"], "targetId": target["id"], "profileRevision": choices["Wanderstab"]["revision"]}
+        for profile, fields in (
+            ("free", {"manualDamage": 4}),
+            (choices["Wanderstab"]["id"], {"bonusDamage": -1}),
+            (choices["Wanderstab"]["id"], {"manualDamage": 4}),
+            (choices["Testschutz"]["id"], {"manualDamage": 4}),
+        ):
+            refused = self.map_action(path, "attack", {**payload, "profileId": profile, **fields}, 3, **as_player)
+            self.assertEqual(refused.status_code, 422, refused.json)
+        rolled = {**payload, "profileId": choices["Wanderstab"]["id"], "bonusDamage": 3}
+        with patch("vtt.rules.roll_die", return_value=1):
+            miss = self.map_action(path, "attack", rolled, 3, **as_player)
+        self.assertEqual(miss.json["attack"]["outcome"], "miss")
+        self.assertIsNone(miss.json["attack"]["damage"])
+        op = uuid4()
+        with patch("vtt.rules.roll_die", side_effect=[20, 2, 2]):
+            hit = self.map_action(path, "attack", rolled, 4, operation=op, **as_player)
+        self.assertEqual(hit.json["attack"]["damage"]["total"], 6)
+        self.assertEqual(hit.json["attack"]["damage"]["bonus"], 3)
+        self.assertEqual(self.map_action(path, "attack", rolled, 4, operation=op, **as_player).json["attack"], hit.json["attack"])
+
+        direct = {"tokenId": target["id"], "targetId": hero["id"], "profileRevision": 0, "profileId": "free"}
+        with patch("vtt.rules.roll_die") as die:
+            recorded = self.map_action(path, "attack", {**direct, "manualDamage": 2}, 5)
+        die.assert_not_called()
+        self.assertEqual(recorded.status_code, 200, recorded.json)
+        self.assertEqual(recorded.json["attack"]["outcome"], "manual")
+        self.assertIsNone(recorded.json["attack"]["hitRoll"])
+        self.assertEqual(self.call(self.dm_browser, "GET", self.sheet).json["hp"]["current"], 10)
+        with patch("vtt.rules.roll_die", return_value=8):
+            rolled_manual = self.map_action(path, "attack", {**direct, "manualRoll": {"attackBonus": 6, "damage": "2"}}, 6)
+        self.assertEqual(rolled_manual.status_code, 200, rolled_manual.json)
+        self.assertEqual(rolled_manual.json["attack"]["hitRoll"]["total"], 14)
+        self.assertEqual(self.call(self.dm_browser, "GET", self.sheet).json["hp"]["current"], 8)
+
     def test_play_actions_persist_resources_and_audit(self):
         player, joined = self.redeem(self.invite()["token"])
         csrf = joined.json["csrfToken"]
@@ -149,6 +494,272 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(sheet["play"]["conditions"], ["poisoned"])
         self.assertEqual(self.action(self.dm_browser, self.dm_csrf, "slot_override", {"limits": None}, 7).status_code, 200)
         self.assertIsNone(self.call(player, "GET", self.sheet).json["slotOverride"])
+
+    def test_versioned_campaign_level_up_and_undo(self):
+        with self.factory.begin() as db:
+            db.get(User, self.dm.id).is_admin = True
+        rulesets = self.call(self.dm_browser, "GET", "/rulesets").json
+        self.assertEqual({row["code"] for row in rulesets}, {"legacy", "srd-5.1", "srd-5.2.1"})
+        campaign_id = str(uuid4())
+        campaign = {"id": campaign_id, "name": "Regelprobe 2024", "rulesetCode": "srd-5.2.1"}
+        created = self.call(self.dm_browser, "POST", "/campaigns", csrf=self.dm_csrf, json=campaign)
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json["ruleset"], "srd-5.2.1")
+        conflict = self.call(self.dm_browser, "POST", "/campaigns", csrf=self.dm_csrf,
+                             json={**campaign, "rulesetCode": "srd-5.1"})
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(self.call(self.dm_browser, "GET", self.path).json["campaign"]["ruleset"], "legacy")
+
+        path = f"/campaigns/{campaign_id}"
+        character_id = str(uuid4())
+        abilities = dict(strength=8, dexterity=14, constitution=14, intelligence=16, wisdom=10, charisma=10)
+        created = self.call(self.dm_browser, "POST", f"{path}/characters", csrf=self.dm_csrf, json={
+            "id": character_id, "name": "Regelmagier", "kind": "pc", "className": "wizard", "species": "",
+            "level": 2, "hpMax": 12, "armorClass": 12, "abilities": abilities,
+        })
+        self.assertEqual(created.status_code, 201)
+        sheet_uri = f"{path}/characters/{character_id}"
+        choices = {"roll": None, "subclassCode": "evocation"}
+
+        def action(name, payload, revision, request_id=None, browser=None, csrf=None):
+            return self.call(browser or self.dm_browser, "POST", f"{sheet_uri}/actions", csrf=csrf or self.dm_csrf, json={
+                "action": name, "payload": payload, "expectedRevision": revision, "operationId": str(request_id or uuid4()),
+            })
+
+        invitation = self.call(self.dm_browser, "POST", f"{path}/invitations", csrf=self.dm_csrf, json={"role": "PLAYER"})
+        player, joined = self.redeem(invitation.json["token"])
+        user_id, player_csrf = joined.json["user"]["id"], joined.json["csrfToken"]
+        preview_uri = f"{sheet_uri}/level-up/preview"
+        self.assertEqual(self.call(player, "POST", preview_uri, csrf=player_csrf,
+                                   json={**choices, "expectedRevision": 0}).status_code, 404)
+        self.assertEqual(self.call(self.dm_browser, "PUT", f"{sheet_uri}/access/{user_id}", csrf=self.dm_csrf,
+                                   json={"allowed": True}).status_code, 204)
+        self.assertEqual(action("level_up", choices, 0, browser=player, csrf=player_csrf).status_code, 403)
+        self.assertEqual(action("level_up", {**choices, "subclassCode": "champion"}, 0).status_code, 422)
+        preview = self.call(self.dm_browser, "POST", preview_uri, csrf=self.dm_csrf, json={**choices, "expectedRevision": 0})
+        self.assertEqual(preview.status_code, 200)
+        plan = preview.json
+        self.assertEqual((plan["before"]["level"], plan["after"]["level"], plan["hpGain"]), (2, 3, 6))
+        self.assertEqual(plan["after"]["slots"][:2], [4, 2])
+        self.assertIn("Wirksame Zaubertricks", {feature["name"] for feature in plan["newFeatures"]})
+        alternative = self.call(player, "POST", preview_uri, csrf=player_csrf,
+                                json={**choices, "subclassCode": "bladesinger", "expectedRevision": 0})
+        self.assertEqual(alternative.status_code, 200)
+        self.assertIn("Klingengesang", {feature["name"] for feature in alternative.json["newFeatures"]})
+        options = self.call(player, "GET", sheet_uri).json["advancement"]
+        self.assertFalse(options["canApply"])
+        self.assertEqual({option["code"] for option in options["subclassOptions"]}, {"evocation", "bladesinger"})
+        self.assertEqual(self.call(self.dm_browser, "GET", sheet_uri).json["hp"]["revision"], 0)
+
+        operation = uuid4()
+        applied = action("level_up", choices, 0, operation)
+        self.assertEqual(applied.status_code, 200)
+        self.assertEqual(applied.json["after"], plan["after"])
+        self.assertEqual(applied.json["newFeatures"], plan["newFeatures"])
+        self.assertEqual(action("level_up", choices, 0, operation).json, applied.json)
+        self.assertEqual(action("level_up", choices, 0).status_code, 409)
+        sheet = self.call(player, "GET", sheet_uri).json
+        self.assertEqual((sheet["level"], sheet["hp"]["maximum"], sheet["hp"]["current"]), (3, 18, 12))
+        self.assertEqual(sheet["subclass"]["code"], "evocation")
+        self.assertTrue(sheet["advancement"]["abilityImprovement"])
+        self.assertIsNone(sheet["advancement"]["undoLevel"])
+        self.assertIn("Wirksame Zaubertricks", {feature["name"] for feature in sheet["features"]})
+        self.assertNotIn("Klingengesang", {feature["name"] for feature in sheet["features"]})
+        self.assertEqual(action("undo_level_up", {}, 1, browser=player, csrf=player_csrf).status_code, 403)
+
+        undone = action("undo_level_up", {}, 1)
+        self.assertEqual(undone.status_code, 200)
+        self.assertEqual(undone.json["after"], plan["before"])
+        sheet = self.call(self.dm_browser, "GET", sheet_uri).json
+        self.assertEqual((sheet["level"], sheet["hp"]["maximum"], sheet["subclass"]), (2, 12, None))
+        self.assertFalse(any(feature["source"] == "subclass" for feature in sheet["features"]))
+        self.assertEqual(action("short_rest", {"dice": 2}, 2).status_code, 200)
+        self.assertEqual(action("long_rest", {}, 3).json["recoveredDice"], 2)
+        self.assertEqual(action("level_up", choices, 4).status_code, 200)
+        self.assertEqual(action("temp_hp", {"value": 4}, 5).status_code, 200)
+        self.assertEqual(action("undo_level_up", {}, 6).status_code, 409)
+        self.assertEqual(action("damage", {"quantity": 20}, 6).status_code, 200)
+        self.assertEqual(action("short_rest", {"dice": 0}, 7).status_code, 422)
+
+        paladin_id = str(uuid4())
+        paladin = self.call(self.dm_browser, "POST", f"{path}/characters", csrf=self.dm_csrf, json={
+            "id": paladin_id, "name": "Regelpaladin", "kind": "pc", "className": "paladin", "species": "",
+            "level": 1, "hpMax": 12, "armorClass": 12, "abilities": abilities,
+        })
+        self.assertEqual(paladin.status_code, 201)
+        paladin_actions = f"{path}/characters/{paladin_id}/actions"
+        override = self.call(self.dm_browser, "POST", paladin_actions, csrf=self.dm_csrf, json={
+            "action": "slot_override", "payload": {"limits": [3] + [0] * 8}, "expectedRevision": 0,
+            "operationId": str(uuid4()),
+        })
+        self.assertEqual(override.status_code, 200)
+        reset = self.call(self.dm_browser, "POST", paladin_actions, csrf=self.dm_csrf, json={
+            "action": "slot_override", "payload": {"limits": None}, "expectedRevision": 1, "operationId": str(uuid4()),
+        })
+        self.assertEqual(reset.json["current"], [2] + [0] * 8)
+
+    def test_2024_ability_improvement_is_validated_applied_and_undone(self):
+        with self.factory.begin() as db:
+            db.get(Campaign, self.campaign.id).ruleset_code = "srd-5.2.1"
+        fighter_id = str(uuid4())
+        uri = f"{self.path}/characters/{fighter_id}"
+        created = self.call(self.dm_browser, "POST", self.path + "/characters", csrf=self.dm_csrf, json={
+            "id": fighter_id, "name": "Regelkämpfer", "kind": "pc", "className": "fighter", "subclassCode": "battle-master",
+            "species": "", "level": 3, "hpMax": 28, "armorClass": 12,
+            "abilities": dict(strength=19, dexterity=15, constitution=14, intelligence=10, wisdom=10, charisma=10),
+        })
+        self.assertEqual(created.status_code, 201)
+        original = self.call(self.dm_browser, "GET", uri).json
+        self.assertEqual(original["subclass"]["code"], "battle-master")
+        self.assertTrue(any(feature["source"] == "subclass" for feature in original["features"]))
+
+        def choices(increases):
+            return {"roll": None, "subclassCode": None, "abilityIncreases": increases}
+
+        def preview(increases, revision=0):
+            return self.call(self.dm_browser, "POST", uri + "/level-up/preview", csrf=self.dm_csrf,
+                             json={**choices(increases), "expectedRevision": revision})
+
+        def action(name, payload, revision):
+            return self.call(self.dm_browser, "POST", uri + "/actions", csrf=self.dm_csrf, json={
+                "action": name, "payload": payload, "expectedRevision": revision, "operationId": str(uuid4()),
+            })
+
+        for invalid in ({"strength": 2}, {"constitution": 1}, {"constitution": True, "dexterity": 1}, {"armorClass": 2}):
+            self.assertEqual(preview(invalid).status_code, 422)
+            self.assertEqual(action("level_up", choices(invalid), 0).status_code, 422)
+        pair = preview({"strength": 1, "dexterity": 1})
+        self.assertEqual(pair.status_code, 200)
+        self.assertEqual([change["after"] for change in pair.json["abilityChanges"]], [20, 16])
+        self.assertEqual(self.call(self.dm_browser, "GET", uri).json, original)
+
+        increases = {"constitution": 2}
+        plan = preview(increases).json
+        self.assertEqual((plan["baseHp"], plan["constitutionModifier"], plan["retroactiveHp"], plan["hpGain"]), (6, 3, 3, 12))
+        applied = action("level_up", choices(increases), 0)
+        self.assertEqual(applied.status_code, 200)
+        self.assertEqual(applied.json["after"], plan["after"])
+        updated = self.call(self.dm_browser, "GET", uri).json
+        self.assertEqual(updated["hp"], {"current": 28, "maximum": 40, "revision": 1})
+        self.assertEqual(updated["abilities"]["constitution"], {"score": 16, "modifier": 3})
+        self.assertEqual(updated["savingThrows"]["constitution"], 5)
+        self.assertEqual(preview(increases, 1).status_code, 422)
+
+        undone = action("undo_level_up", {}, 1)
+        self.assertEqual(undone.status_code, 200)
+        restored = self.call(self.dm_browser, "GET", uri).json
+        self.assertEqual(restored["hp"], {"current": 28, "maximum": 28, "revision": 2})
+        for field in ("level", "abilities", "savingThrows", "features", "subclass"):
+            self.assertEqual(restored[field], original[field])
+
+    def test_existing_campaign_ruleset_switch_requires_fresh_character_preview(self):
+        paladin_id = str(uuid4())
+        abilities = dict(strength=14, dexterity=10, constitution=14, intelligence=10, wisdom=10, charisma=14)
+        created = self.call(self.dm_browser, "POST", f"{self.path}/characters", csrf=self.dm_csrf, json={
+            "id": paladin_id, "name": "Testpaladin", "kind": "pc", "className": "Paladin", "species": "",
+            "level": 1, "hpMax": 12, "armorClass": 12, "abilities": abilities,
+        })
+        self.assertEqual(created.status_code, 201)
+        ruleset = f"{self.path}/dm/ruleset"
+        target = {"rulesetCode": "srd-5.2.1", "expectedRevision": 0}
+
+        def preview():
+            return self.call(self.dm_browser, "POST", ruleset + "/preview", csrf=self.dm_csrf, json=target)
+
+        def switch(plan):
+            return self.call(self.dm_browser, "PUT", ruleset, csrf=self.dm_csrf,
+                             json={**target, "characterRevisions": plan["characterRevisions"]})
+
+        player, joined = self.redeem(self.invite()["token"])
+        self.grant(joined.json["user"]["id"])
+        self.assertEqual(self.call(player, "POST", ruleset + "/preview", csrf=joined.json["csrfToken"], json=target).status_code, 403)
+        first = preview()
+        self.assertEqual(first.status_code, 200)
+        effect = next(item for item in first.json["effects"] if item["id"] == paladin_id)
+        self.assertEqual(effect["slots"], [{"level": 1, "previous": 0, "next": 2}])
+        self.assertEqual(self.action(self.dm_browser, self.dm_csrf, "temp_hp", {"value": 3}, 0).status_code, 200)
+        self.assertEqual(switch(first.json).status_code, 409)
+        self.assertEqual(self.call(self.dm_browser, "GET", self.path).json["campaign"]["ruleset"], "legacy")
+
+        fresh = preview().json
+        changed = switch(fresh)
+        self.assertEqual(changed.status_code, 200)
+        self.assertEqual(changed.json["ruleset"], "srd-5.2.1")
+        self.assertEqual(switch(fresh).json, changed.json)
+        paladin = self.call(self.dm_browser, "GET", f"{self.path}/characters/{paladin_id}").json
+        self.assertEqual((paladin["hp"]["current"], paladin["hp"]["maximum"], paladin["hp"]["revision"]), (12, 12, 1))
+        self.assertEqual(paladin["play"]["slots"][0]["maximum"], 2)
+        bladesinger = next(entry for entry in self.call(self.dm_browser, "GET", self.path).json["characters"]
+                           if entry["name"] == "Rowan Kieselgrund")
+        sheet = self.call(self.dm_browser, "GET", f"{self.path}/characters/{bladesinger['id']}").json
+        self.assertEqual((sheet["className"], sheet["subclass"]["code"]), ("Wizard (Bladesinger)", "bladesinger"))
+        self.assertIn("Klingengesang", {feature["name"] for feature in sheet["features"]})
+        self.assertEqual(self.action(self.dm_browser, self.dm_csrf, "roll", {"expression": "1d20"}, 1).status_code, 409)
+        with self.factory() as db:
+            change = db.get(CampaignRulesetChange, (self.campaign.id, 1))
+            self.assertEqual((change.previous_code, change.ruleset_code, change.actor_id), ("legacy", "srd-5.2.1", self.dm.id))
+            self.assertEqual(activate_import(db, read_snapshot(self.fixture), self.slug)["status"], "already_imported")
+
+    def test_shared_catalog_is_opt_in_and_copies_used_records_once(self):
+        sharing = self.path + "/dm/catalog-share"
+
+        def share(enabled, revision):
+            return self.call(self.dm_browser, "PUT", sharing, csrf=self.dm_csrf,
+                             json={"shared": enabled, "expectedRevision": revision})
+
+        self.assertEqual(share(True, 0).status_code, 403)
+        with self.factory.begin() as db:
+            db.get(User, self.dm.id).is_admin = True
+            other_dm = create_user(db, f"other-dm-{self.tag}", "Weitere Spielleitung", self.password)
+            other = Campaign(slug=f"second-{self.tag}", name="Andere Kampagne", ruleset_code="srd-5.2.1")
+            db.add(other)
+            db.flush()
+            db.add(Membership(campaign_id=other.id, user_id=other_dm.id, role=Role.DM))
+            hero = Character(campaign_id=other.id, name="Katalogprobe", hp_current=10, hp_max=10)
+            db.add(hero)
+        dm, dm_csrf = self.login(other_dm.username)
+        path, sheet = f"/campaigns/{other.id}", f"/campaigns/{other.id}/characters/{hero.id}"
+        invite = self.call(dm, "POST", path + "/invitations", csrf=dm_csrf, json={"role": "PLAYER"})
+        player, joined = self.redeem(invite.json["token"])
+        self.assertEqual(self.call(dm, "PUT", f"{sheet}/access/{joined.json['user']['id']}", csrf=dm_csrf,
+                                   json={"allowed": True}).status_code, 204)
+
+        def action(browser, csrf, command, payload, revision):
+            return self.call(browser, "POST", sheet + "/actions", csrf=csrf, json={
+                "action": command, "payload": payload, "expectedRevision": revision, "operationId": str(uuid4()),
+            })
+
+        player_csrf = joined.json["csrfToken"]
+        item = self.call(self.dm_browser, "GET", self.path + "/dm/library/items?q=Wanderstab").json[0]
+        spell = self.call(self.dm_browser, "GET", self.path + "/dm/library/spells?q=Funkenspur").json[0]
+        request = {"itemId": item["id"], "quantity": 1}
+        self.assertEqual(self.call(player, "GET", sheet + "/catalog?q=Wanderstab").json, [])
+        self.assertEqual(action(player, player_csrf, "request_item", request, 0).status_code, 404)
+        self.assertEqual(share(True, 0).status_code, 200)
+        self.assertTrue(self.call(player, "GET", sheet + "/catalog?q=Wanderstab").json[0]["fromSharedCatalog"])
+        self.assertEqual(self.call(player, "GET", sheet + "/catalog?kind=spells&q=Funkenspur").json[0]["id"], spell["id"])
+        item_path = path + "/dm/library/items/" + item["id"]
+        self.assertTrue(self.call(dm, "GET", item_path).json["fromSharedCatalog"])
+        self.assertEqual(self.call(dm, "PUT", item_path, csrf=dm_csrf,
+                                   json={"name": "Fremde Änderung", "category": "weapon", "expectedRevision": 0}).status_code, 404)
+        self.assertEqual(action(player, player_csrf, "assign_spell", {"spellId": spell["id"]}, 0).status_code, 403)
+
+        first = action(player, player_csrf, "request_item", request, 0)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(action(player, player_csrf, "request_item", request, 1).status_code, 200)
+        self.assertEqual(action(dm, dm_csrf, "assign_spell", {"spellId": spell["id"]}, 2).status_code, 200)
+        self.assertEqual(share(False, 1).status_code, 200)
+        self.assertEqual(self.call(dm, "GET", item_path).status_code, 404)
+        self.assertEqual(action(player, player_csrf, "request_item", request, 3).status_code, 404)
+        approved = self.call(dm, "PUT", sheet + f"/item-requests/{first.json['requestId']}", csrf=dm_csrf, json={"approved": True})
+        self.assertEqual(approved.status_code, 204)
+        saved = self.call(player, "GET", sheet).json
+        self.assertEqual(saved["items"][0]["name"], "Wanderstab")
+        self.assertEqual(saved["spells"][0]["name"], "Funkenspur")
+        with self.factory() as db:
+            for model, source in ((ItemDefinition, item), (SpellDefinition, spell)):
+                copies = db.scalars(select(model).where(model.campaign_id == other.id)).all()
+                self.assertEqual([copy.catalog_source_id for copy in copies], [UUID(source["id"])])
 
     def test_short_rest_spends_bladesinger_hit_dice(self):
         with self.factory() as db:
@@ -413,7 +1024,16 @@ class ReleaseTests(unittest.TestCase):
         view = action("advance", {}, 9).json
         self.assertEqual((view["round"], view["currentTurn"]), (2, ids[0]))
         self.assertEqual([entry["hpCurrent"] for entry in view["participants"]], [12, 3, 16])
-        self.assertEqual(action("finish", {}, 10).json["status"], "finished")
+        archived = self.call(self.dm_browser, "POST", f"{self.path}/characters/{character_id}/actions", csrf=self.dm_csrf, json={
+            "action": "set_active", "payload": {"active": False}, "expectedRevision": 0, "operationId": str(uuid4()),
+        })
+        self.assertEqual(archived.status_code, 200)
+        self.assertEqual(action("advance", {}, 10).json["currentTurn"], ids[1])
+        self.assertEqual(action("advance", {}, 11).json["currentTurn"], ids[2])
+        view = action("advance", {}, 12).json
+        self.assertEqual((view["round"], view["currentTurn"]), (3, ids[1]))
+        self.assertFalse(view["participants"][0]["active"])
+        self.assertEqual(action("finish", {}, 13).json["status"], "finished")
 
     def test_item_request_approval_and_equipment_are_atomic(self):
         player, joined = self.redeem(self.invite()["token"])

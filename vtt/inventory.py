@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .catalog import use_catalog_record
 from .errors import VttError, invalid, not_found
 from .models import Character, CharacterItem, ItemDefinition, ItemRequest
 
@@ -52,14 +53,10 @@ def inventory_action(db: Session, character: Character, action: str, stack_id: U
 
 
 def request_item(db: Session, character: Character, item_id: UUID, user_id: UUID, quantity: int) -> dict:
-    item = db.scalar(select(ItemDefinition).where(
-        ItemDefinition.id == item_id, ItemDefinition.campaign_id == character.campaign_id,
-    ))
-    if item is None:
-        raise not_found()
+    item = use_catalog_record(db, character.campaign_id, ItemDefinition, item_id)
     request_id = uuid4()
     db.add(ItemRequest(id=request_id, campaign_id=character.campaign_id, character_id=character.id,
-                       item_id=item_id, requested_by=user_id, quantity=quantity))
+                       item_id=item.id, requested_by=user_id, quantity=quantity))
     return {"summary": f"{quantity} × {item.name} angefragt", "requestId": str(request_id)}
 
 

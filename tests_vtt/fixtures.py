@@ -18,8 +18,10 @@ def create_legacy_fixture(path: Path) -> None:
                'Kundschafterin', 9, 17, 14, 5, 2, 0, 20, 12, 'Private fixture notes', 9, '007'),
               (2, 'Rowan Kieselgrund', 6, 'Zwerg', 'Wizard (Bladesinger)', 11, 0, 25, 800,
                'Gelehrter', 12, 10, 10, 0, 1, 0, 14, 5, NULL, 0, NULL);
-            CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, type REAL, baseValue INTEGER, weight INTEGER);
-            INSERT INTO items VALUES (1, 'Wanderstab', 'weapon', 10, 2), (2, 'Proviant', 'replenishable', '2 sp', 0.5);
+            CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, type REAL, baseValue INTEGER, weight INTEGER,
+                                wep_type TEXT, wep_dam_dice TEXT);
+            INSERT INTO items VALUES (1, 'Wanderstab', 'weapon', 10, 2, 'melee', '1d6'),
+                                     (2, 'Proviant', 'replenishable', '2 sp', 0.5, NULL, NULL);
             CREATE TABLE inventory (characterId INTEGER, itemId INTEGER, isEquipped INTEGER, amount INTEGER);
             INSERT INTO inventory VALUES (1, 2, NULL, 3), (2, 2, NULL, 0);
             CREATE TABLE equipment (player_id INTEGER, item_id INTEGER);

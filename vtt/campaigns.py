@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session
 from .errors import VttError, invalid, not_found
 from .identity import create_user, digest, now, valid_token
 from .inventory import requests_view
-from .models import Campaign, Character, CharacterAccess, Invitation, Membership, Role, User
+from .models import Campaign, Character, CharacterAccess, Invitation, Membership, Role, RulesetVersion, User
+from .rulebooks import RULEBOOKS, Rulebook
 
 INVITATION_LIFETIME = timedelta(hours=48)
 
@@ -28,7 +29,23 @@ def require_membership(
 
 
 def campaign_view(campaign: Campaign, role: str) -> dict:
-    return {"id": str(campaign.id), "name": campaign.name, "ruleset": campaign.ruleset_code, "role": role}
+    return {"id": str(campaign.id), "name": campaign.name, "ruleset": campaign.ruleset_code,
+            "rulesetLabel": RULEBOOKS[campaign.ruleset_code].label, "role": role, "catalogShared": campaign.catalog_shared}
+
+
+def require_ruleset(code) -> Rulebook:
+    if not isinstance(code, str) or code not in RULEBOOKS:
+        raise invalid("Wähle eine verfügbare Regelversion.")
+    return RULEBOOKS[code]
+
+
+def list_rulesets(db: Session) -> list[dict]:
+    return [
+        {"code": row.code, "label": RULEBOOKS[row.code].label, "edition": row.edition, "version": row.version,
+         "sourceUrl": row.source_url, "license": row.license_code}
+        for row in db.scalars(select(RulesetVersion).order_by(RulesetVersion.edition, RulesetVersion.version))
+        if row.code in RULEBOOKS
+    ]
 
 
 def list_campaigns(db: Session, user_id: UUID) -> list[dict]:
@@ -131,12 +148,15 @@ def set_character_access(
     target = require_membership(db, campaign_id, user_id, lock=True)
     if target.role == Role.DM:
         raise invalid("Die Spielleitung hat bereits Zugriff auf alle Charaktere dieser Kampagne.")
-    character = db.scalar(
-        select(Character.id).where(Character.campaign_id == campaign_id, Character.id == character_id),
+    active = db.scalar(
+        select(Character.active).where(Character.campaign_id == campaign_id, Character.id == character_id)
+        .with_for_update(read=True),
     )
-    if character is None:
+    if active is None:
         raise not_found()
     if allowed:
+        if not active:
+            raise VttError(409, "character_inactive", "Dieser Charakter ist deaktiviert.")
         db.execute(
             insert(CharacterAccess).values(campaign_id=campaign_id, character_id=character_id, user_id=user_id)
             .on_conflict_do_nothing(),
@@ -156,7 +176,7 @@ def management_view(db: Session, campaign_id: UUID, actor: User) -> dict:
         .join(Membership).where(Membership.campaign_id == campaign_id).order_by(User.display_name, User.id),
     ).all()
     characters = db.execute(
-        select(Character.id, Character.name).where(Character.campaign_id == campaign_id)
+        select(Character.id, Character.name).where(Character.campaign_id == campaign_id, Character.active.is_(True))
         .order_by(Character.name, Character.id),
     ).all()
     grants = db.execute(

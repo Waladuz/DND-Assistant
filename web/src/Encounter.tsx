@@ -13,7 +13,7 @@ function Setup({ base, run, busy }: { base: string; run: RunCommand; busy: boole
   const [subject, setSubject] = useState("");
   const { data: dashboard, error } = useResource<DashboardData>(`${base}/dm`);
   const { data: monsters, error: monsterError } = useResource<LibraryEntry[]>(`${base}/dm/library/monsters?q=${encodeURIComponent(query)}`);
-  const records = kind === "character" ? dashboard?.characters : monsters;
+  const records = kind === "character" ? dashboard?.characters.filter(({ active }) => active) : monsters;
 
   function add(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -63,6 +63,7 @@ function Participants({ encounter, base, run, busy }: { encounter: EncounterView
         <div className="participant-title">
           <strong>{participant.characterId ? <Link to={`${base}/characters/${participant.characterId}`}>{participant.name}</Link> :
             participant.name}</strong>
+          {!participant.active && <span className="state-pill">Deaktiviert</span>}
           {current && <span className="state-pill active">Am Zug</span>}
         </div>
         <div className="participant-values">
@@ -125,7 +126,7 @@ export function EncounterPage({ campaignId, id, session }: { campaignId: string;
     } finally { setBusy(false); }
   }
 
-  const ready = !!data?.participants.length && data.participants.every((entry) => entry.initiative !== null);
+  const ready = !!data?.participants.length && data.participants.every((entry) => entry.active && entry.initiative !== null);
   return <main className="workspace">
     <BackLink to={`${base}/dm`}>DM-Dashboard</BackLink>
     {error ? <Alert>{error}</Alert> : !data ? <Loading /> : <>

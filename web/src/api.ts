@@ -18,7 +18,60 @@ export interface Campaign {
   id: string;
   name: string;
   ruleset: string;
+  rulesetLabel: string;
   role: Role;
+  catalogShared: boolean;
+}
+
+export interface RulesetVersion {
+  code: string;
+  label: string;
+}
+
+export interface RulesetChangePreview {
+  expectedRevision: number;
+  characterRevisions: Record<string, number>;
+  currentLabel: string;
+  targetCode: string;
+  targetLabel: string;
+  effects: { id: string; name: string; notes: string[];
+    slots: { level: number; previous: number; next: number }[] }[];
+}
+
+export interface Subclass {
+  code: string;
+  name: string;
+  unlockLevel: number;
+}
+
+export interface CharacterFeature {
+  id: string;
+  source: "class" | "subclass";
+  level: number;
+  name: string;
+  description: string;
+}
+
+interface LevelValues {
+  level: number;
+  hpMax: number;
+  hpCurrent: number;
+  proficiency: number;
+  slots: number[];
+}
+
+export interface LevelUpPreview {
+  expectedRevision: number;
+  baseHp: number;
+  constitutionModifier: number;
+  hpGain: number;
+  retroactiveHp: number;
+  abilityChanges: { code: string; before: number; after: number }[];
+  newFeatures: CharacterFeature[];
+  progressionChanges: { name: string; before: string | null; after: string }[];
+  slotsOverridden: boolean;
+  before: LevelValues;
+  after: LevelValues;
 }
 
 export interface Health {
@@ -31,6 +84,7 @@ export interface CharacterSummary {
   id: string;
   name: string;
   kind: "pc" | "npc";
+  active: boolean;
   level: number | null;
   className: string | null;
   species: string | null;
@@ -42,18 +96,48 @@ export interface CampaignDetails {
   characters: CharacterSummary[];
 }
 
+export interface CharacterOptions {
+  classOptions: { code: string; name: string; subclasses: Subclass[]; skills: string[]; skillLimit: number }[];
+  coreSpecies: string[];
+  additionalSpecies: string[];
+  customClassForPlayer: boolean;
+}
+
 export interface CharacterSheet extends CharacterSummary {
   campaign: Campaign;
   canEditHp: boolean;
+  proficiencyBonus: number | null;
+  subclass: Subclass | null;
+  features: CharacterFeature[];
+  featureValues: Record<string, string>;
+  advancement: {
+    reason: string | null;
+    nextLevel: number | null;
+    hitDie: number | null;
+    subclassOptions: (Subclass & { features: CharacterFeature[] })[];
+    abilityImprovement: boolean;
+    canApply: boolean;
+    undoLevel: number | null;
+  } | null;
   abilities: Record<string, { score: number; modifier: number }>;
   savingThrows: Record<string, number>;
   skills: Record<string, number>;
+  editing: (CharacterOptions & {
+    classCode: string;
+    subclassCode: string | null;
+    classSkills: string[];
+    calculatedSkills: Record<string, number>;
+    calculatedSaves: Record<string, number>;
+    skillOverrides: Record<string, number>;
+    saveOverrides: Record<string, number>;
+    deletionBlocker: string | null;
+  }) | null;
   background: string | null;
   experience: number | null;
   baseAc: number | null;
   initiative: number | null;
   speed: number | null;
-  items: { id: string; name: string; category: string; quantity: number; equipped: boolean }[];
+  items: { id: string; itemId: string; name: string; category: string; quantity: number; equipped: boolean }[];
   spells: {
     id: string; name: string; level: number; school: string | null; castingTime: string | null;
     range: string | null; duration: string | null; description: string | null;
@@ -62,6 +146,7 @@ export interface CharacterSheet extends CharacterSummary {
   hpHistory: { revision: number; previous: number; current: number; actor: string; createdAt: string }[];
   play: {
     tempHp: number;
+    shortRestMinimumHp: number;
     conditions: string[];
     slots: { level: number; maximum: number; remaining: number }[];
     hitDice: { sides: number; remaining: number } | null;
@@ -102,14 +187,14 @@ export interface EncounterSummary {
   imported: boolean;
 }
 
-export interface DashboardData {
+export interface DashboardData extends CharacterOptions {
   campaign: Campaign & { revision: number };
   encounters: EncounterSummary[];
-  characters: Pick<CharacterSummary, "id" | "kind" | "name" | "className" | "level">[];
+  characters: Pick<CharacterSummary, "id" | "kind" | "active" | "name" | "className" | "level">[];
 }
 
 export type LibraryKind = "monsters" | "items" | "spells";
-export type LibraryEntry = { id: string; name: string };
+export type LibraryEntry = { id: string; name: string; fromSharedCatalog?: boolean };
 export type MonsterAction = { name: string; description: string | null };
 export type MonsterSnapshot = { armorClass: number; speed: number; actions: MonsterAction[] };
 
@@ -123,6 +208,7 @@ export interface EncounterView extends EncounterSummary {
     bonus: number | null;
     characterId: string | null;
     kind: "character" | "monster";
+    active: boolean;
     hpCurrent: number;
     hpMax: number;
     monster: MonsterSnapshot | null;
@@ -142,8 +228,44 @@ export interface BattleToken {
   y: number;
   revision: number;
   kind: "character" | "monster";
+  active: boolean;
   portraitPath: string | null;
   canMove: boolean;
+  defeated: boolean;
+  characterId?: string | null;
+  hp: { current: number; maximum: number; temporary: number } | null;
+  attacks: AttackProfile[];
+}
+
+export type AttackKind = "weapon" | "spell" | "ability";
+
+export interface AttackProfile {
+  id: string;
+  name: string;
+  kind: AttackKind;
+  mode: "roll" | "manual" | "effect";
+  attackBonus: number | null;
+  damage: string | null;
+  rangeCells: number | null;
+  revision: number;
+  available: boolean;
+  canEnterRoll?: boolean;
+  editable?: boolean;
+  itemId?: string | null;
+  spellId?: string | null;
+}
+
+export interface MapAttackResult {
+  attacker: string;
+  target: string;
+  profile: string;
+  hitRoll: { die: number; bonus: number; total: number } | null;
+  outcome: "miss" | "hit" | "critical" | "manual";
+  damage: { expression: string; rolls: number[]; modifier: number; total: number; bonus?: number } | null;
+  targetDefeated: boolean;
+  armorClass?: number;
+  hpLost?: number;
+  tempHpLost?: number;
 }
 
 export interface BattleMapView extends BattleMapSummary {
@@ -154,6 +276,7 @@ export interface BattleMapView extends BattleMapSummary {
   imagePath: string;
   grid: { cellWidth: number; cellHeight: number; originX: number; originY: number; visible: boolean; snap: boolean };
   tokens: BattleToken[];
+  attack?: MapAttackResult;
 }
 
 export class ApiError extends Error {

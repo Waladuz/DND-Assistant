@@ -2,10 +2,12 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
+from . import map_combat
 from .campaigns import campaign_view, require_membership
 from .dm import revision_check
+from .encounters import get_encounter
 from .errors import VttError, invalid, not_found
 from .identity import validated_label
 from .map_images import Raster
@@ -19,8 +21,14 @@ FIELDS = {
     "move": {"tokenId", "x", "y"},
     "add_token": {"kind", "subjectId"},
     "remove_token": {"tokenId"},
+    "attack": {"tokenId", "targetId", "profileId", "profileRevision"},
+    "save_attack_profile": {"tokenId", "profileId", "profileRevision", "name", "kind", "attackBonus", "damage",
+                            "rangeCells", "itemId", "spellId"},
+    "remove_attack_profile": {"tokenId", "profileId", "profileRevision"},
+    "set_token_hp": {"tokenId", "current"},
     "settings": {"name", "cellWidth", "cellHeight", "originX", "originY", "gridVisible", "snap", "published"},
 }
+ATTACK_MODIFIERS = {"bonusDamage", "manualDamage", "manualRoll"}
 TOKEN_LIMIT = 100
 TOKEN_PORTRAIT_MATCH = and_(
     TokenPortrait.campaign_id == MapToken.campaign_id,
@@ -79,21 +87,42 @@ def map_view(db: Session, board: BattleMap, actor: User, role: str) -> dict:
         CharacterAccess.campaign_id == board.campaign_id, CharacterAccess.user_id == actor.id,
     ))) if role == Role.PLAYER else set()
     path = f"/campaigns/{board.campaign_id}/maps/{board.id}"
-    tokens = db.execute(select(MapToken, TokenPortrait.id, TokenPortrait.revision)
-                        .outerjoin(TokenPortrait, TOKEN_PORTRAIT_MATCH).where(MapToken.map_id == board.id)
-                        .order_by(MapToken.name, MapToken.id))
+    statement = (select(MapToken, TokenPortrait.id, TokenPortrait.revision, Character, Participant)
+                 .select_from(MapToken).outerjoin(TokenPortrait, TOKEN_PORTRAIT_MATCH)
+                 .outerjoin(Character, Character.id == MapToken.character_id)
+                 .outerjoin(Participant, map_combat.participant_match(board))
+                 .options(load_only(Character.hp_current, Character.hp_max, Character.temp_hp,
+                                    Character.level, Character.revision, Character.active),
+                          load_only(Participant.hp_current, Participant.hp_max))
+                 .where(MapToken.map_id == board.id).order_by(MapToken.name, MapToken.id))
+    if role != Role.DM:
+        statement = statement.where(or_(MapToken.character_id.is_(None), Character.active.is_(True)))
+    rows = db.execute(statement).all()
+    controlled = [
+        (token, character) for token, _, _, character, _ in rows
+        if (role == Role.DM or token.character_id in grants) and (character is None or character.active)
+    ]
+    profiles = map_combat.profiles_for(db, board.campaign_id, controlled, dm=role == Role.DM)
+    tokens = []
+    for token, portrait_id, revision, character, participant in rows:
+        can_control = role == Role.DM or token.character_id in grants
+        active = character is None or character.active
+        current, maximum = map_combat.health(token, character, participant)
+        view = {"id": str(token.id), "name": token.name, "x": token.x, "y": token.y, "revision": token.revision,
+                "kind": "character" if character else "monster", "defeated": current == 0, "active": active,
+                "portraitPath": f"{path}/portraits/{portrait_id}/{revision}" if portrait_id else None,
+                "canMove": can_control and active, "attacks": profiles.get(token.id, []),
+                "hp": {"current": current, "maximum": maximum, "temporary": character.temp_hp if character else 0}
+                if can_control else None}
+        if role == Role.DM:
+            view["characterId"] = str(token.character_id) if token.character_id else None
+        tokens.append(view)
     return {
         **map_summary(board), "width": board.width, "height": board.height, "revision": board.revision,
         "role": role, "imagePath": f"{path}/image",
         "grid": {"cellWidth": board.cell_width, "cellHeight": board.cell_height, "originX": board.origin_x,
                  "originY": board.origin_y, "visible": board.grid_visible, "snap": board.snap},
-        "tokens": [
-            {"id": str(token.id), "name": token.name, "x": token.x, "y": token.y, "revision": token.revision,
-             "kind": "character" if token.character_id else "monster",
-             "portraitPath": f"{path}/portraits/{portrait_id}/{revision}" if portrait_id else None,
-             "canMove": role == Role.DM or token.character_id in grants}
-            for token, portrait_id, revision in tokens
-        ],
+        "tokens": tokens,
     }
 
 
@@ -104,10 +133,15 @@ def read_map(db: Session, campaign_id: UUID, map_id: UUID, actor: User) -> dict:
 
 def read_token_portrait(db: Session, campaign_id: UUID, map_id: UUID, actor: User,
                         portrait_id: UUID, revision: int) -> bytes:
-    board, _ = access_map(db, campaign_id, map_id, actor, lock_snapshot=True)
-    data = db.scalar(select(TokenPortrait.data).join_from(TokenPortrait, MapToken, TOKEN_PORTRAIT_MATCH).where(
+    board, role = access_map(db, campaign_id, map_id, actor, lock_snapshot=True)
+    statement = select(TokenPortrait.data).join_from(TokenPortrait, MapToken, TOKEN_PORTRAIT_MATCH).where(
         MapToken.map_id == board.id, TokenPortrait.id == portrait_id, TokenPortrait.revision == revision,
-    ).limit(1))
+    )
+    if role != Role.DM:
+        statement = statement.outerjoin(Character, Character.id == MapToken.character_id).where(
+            or_(MapToken.character_id.is_(None), Character.active.is_(True)),
+        )
+    data = db.scalar(statement.limit(1))
     if data is None:
         raise not_found()
     return data
@@ -161,8 +195,9 @@ def open_position(board: BattleMap, occupied: set[tuple[int, int]]) -> tuple[int
 def seed_encounter_tokens(db: Session, board: BattleMap) -> int:
     if board.encounter_id is None:
         return 0
-    participants = db.scalars(select(Participant).where(
+    participants = db.scalars(select(Participant).outerjoin(Character, Character.id == Participant.character_id).where(
         Participant.campaign_id == board.campaign_id, Participant.encounter_id == board.encounter_id,
+        or_(Participant.character_id.is_(None), Character.active.is_(True)),
     ).order_by(Participant.sequence).limit(TOKEN_LIMIT)).all()
     occupied: set[tuple[int, int]] = set()
     for participant in participants:
@@ -171,6 +206,8 @@ def seed_encounter_tokens(db: Session, board: BattleMap) -> int:
         db.execute(insert(MapToken).values(
             id=uuid4(), campaign_id=board.campaign_id, map_id=board.id, name=participant.label,
             character_id=participant.character_id, monster_id=participant.monster_id, x=x, y=y,
+            participant_id=participant.id if participant.monster_id else None,
+            hp_current=participant.hp_current, hp_max=participant.hp_max,
         ))
     return len(participants)
 
@@ -178,6 +215,8 @@ def seed_encounter_tokens(db: Session, board: BattleMap) -> int:
 def create_board(db: Session, campaign_id: UUID, map_id: UUID, name: str, raster: Raster, *,
                  cell_width: int, cell_height: int, encounter_id: UUID | None = None,
                  legacy_ordinal: int | None = None, actor_id: UUID | None = None) -> tuple[BattleMap, int]:
+    if encounter_id is not None:
+        get_encounter(db, campaign_id, encounter_id)
     board = db.scalar(insert(BattleMap).values(
         id=map_id, campaign_id=campaign_id, encounter_id=encounter_id, name=name, width=raster.width,
         height=raster.height, cell_width=cell_width, cell_height=cell_height, legacy_ordinal=legacy_ordinal,
@@ -198,23 +237,28 @@ def upload_board(db: Session, campaign_id: UUID, actor: User, map_id: UUID, name
                  encounter_id: UUID | None) -> dict:
     require_membership(db, campaign_id, actor.id, dm=True, lock=True)
     lock_map_campaign(db, campaign_id)
-    if encounter_id is not None and db.scalar(select(Encounter.id).where(
-        Encounter.id == encounter_id, Encounter.campaign_id == campaign_id,
-    )) is None:
-        raise not_found()
     title = validated_label(name, "Der Kartenname", 120)
     board, _ = create_board(db, campaign_id, map_id, title, raster, cell_width=40, cell_height=40,
                             encounter_id=encounter_id, actor_id=actor.id)
     return map_summary(board)
 
 
+def require_token_control(db: Session, token: MapToken, actor: User, role: str, *, lock: bool = True) -> None:
+    if role == Role.DM:
+        return
+    if role != Role.PLAYER or token.character_id is None or db.get(
+        CharacterAccess, (token.campaign_id, token.character_id, actor.id), with_for_update={"read": True} if lock else None,
+    ) is None:
+        raise VttError(403, "forbidden", "Du darfst diesen Token nicht steuern.")
+
+
 def move_token(db: Session, board: BattleMap, actor: User, role: str, data: dict, expected: int) -> bool:
     token = get_token(db, board, uuid_value(data["tokenId"]))
-    if role != Role.DM:
-        if role != Role.PLAYER or token.character_id is None or db.get(
-            CharacterAccess, (board.campaign_id, token.character_id, actor.id), with_for_update={"read": True},
-        ) is None:
-            raise VttError(403, "forbidden", "Du kannst diesen Token nicht bewegen.")
+    if token.character_id and not db.scalar(select(Character.active).where(
+        Character.id == token.character_id,
+    ).with_for_update(read=True)):
+        raise not_found()
+    require_token_control(db, token, actor, role)
     revision_check(token, expected)
     x = integer(data["x"], 0, board.width - 1, "X")
     y = integer(data["y"], 0, board.height - 1, "Y")
@@ -243,16 +287,20 @@ def add_token(db: Session, board: BattleMap, kind, value) -> None:
         model = Monster
     else:
         raise invalid("Wähle einen Charakter oder ein Monster.")
-    name = db.scalar(select(model.name).where(model.id == subject_id, model.campaign_id == board.campaign_id))
-    if name is None:
+    statement = select(model).where(model.id == subject_id, model.campaign_id == board.campaign_id)
+    if model is Character:
+        statement = statement.where(Character.active.is_(True)).with_for_update(read=True)
+    subject = db.scalar(statement)
+    if subject is None:
         raise not_found()
     positions = db.execute(select(MapToken.x, MapToken.y).where(MapToken.map_id == board.id)).tuples().all()
     if len(positions) >= TOKEN_LIMIT:
         raise invalid("Auf eine Karte passen höchstens 100 Tokens.")
     x, y = open_position(board, set(positions))
-    db.add(MapToken(map_id=board.id, campaign_id=board.campaign_id, name=name, x=x, y=y,
+    maximum = subject.hp_max if kind == "monster" else None
+    db.add(MapToken(map_id=board.id, campaign_id=board.campaign_id, name=subject.name, x=x, y=y,
                     character_id=subject_id if kind == "character" else None,
-                    monster_id=subject_id if kind == "monster" else None))
+                    monster_id=subject_id if kind == "monster" else None, hp_current=maximum, hp_max=maximum))
 
 
 def edit_settings(board: BattleMap, data: dict) -> None:
@@ -266,21 +314,54 @@ def edit_settings(board: BattleMap, data: dict) -> None:
     )
 
 
+def maps_with_tokens(db: Session, campaign_id: UUID, match) -> list[tuple[UUID, bool]]:
+    return list(db.execute(select(BattleMap.id, BattleMap.published).where(
+        BattleMap.campaign_id == campaign_id,
+        BattleMap.id.in_(select(MapToken.map_id).where(MapToken.campaign_id == campaign_id, match)),
+    )).tuples())
+
+
+def maps_for_character(db: Session, campaign_id: UUID, character_id: UUID) -> list[tuple[UUID, bool]]:
+    return maps_with_tokens(db, campaign_id, MapToken.character_id == character_id)
+
+
+def maps_for_encounter(db: Session, campaign_id: UUID, encounter_id: UUID) -> list[tuple[UUID, bool]]:
+    return list(db.execute(select(BattleMap.id, BattleMap.published).where(
+        BattleMap.campaign_id == campaign_id, BattleMap.encounter_id == encounter_id,
+    )).tuples())
+
+
 def command(db: Session, campaign_id: UUID, map_id: UUID, actor: User, operation_id: UUID,
-            expected: int, action, payload) -> tuple[dict, bool, bool]:
-    if not isinstance(action, str) or action not in FIELDS or not isinstance(payload, dict) or set(payload) != FIELDS[action]:
+            expected: int, action, payload) -> tuple[dict, list[tuple[UUID, bool]]]:
+    if not isinstance(action, str) or action not in FIELDS or not isinstance(payload, dict):
+        raise invalid("Unbekannte Kartenaktion oder ungültige Felder.")
+    required = FIELDS[action]
+    allowed = required | ATTACK_MODIFIERS if action == "attack" else required
+    if not required <= payload.keys() <= allowed:
         raise invalid("Unbekannte Kartenaktion oder ungültige Felder.")
     board, role = access_map(db, campaign_id, map_id, actor, write=True)
-    if role == Role.SPECTATOR or (role != Role.DM and action != "move"):
+    if role == Role.SPECTATOR or (role != Role.DM and action not in ("move", "attack")):
         raise VttError(403, "forbidden", "Diese Kartenaktion ist der Spielleitung vorbehalten.")
+    if action == "attack" and role == Role.PLAYER:
+        attacker = get_token(db, board, uuid_value(payload["tokenId"]))
+        require_token_control(db, attacker, actor, role, lock=False)
+        if not db.scalar(select(Character.active).where(Character.id == attacker.character_id)):
+            raise not_found()
+        if get_token(db, board, uuid_value(payload["targetId"])).monster_id is None:
+            raise VttError(403, "forbidden", "Spieler können Monster auf der Karte angreifen.")
     inputs = {"action": action, "payload": payload, "revision": expected}
     previous = db.get(MapOperation, (map_id, actor.id, operation_id))
     if previous:
         if previous.inputs != inputs:
             raise VttError(409, "operation_conflict", "Diese Kartenaktion wurde bereits mit anderen Werten ausgeführt.")
-        return map_view(db, board, actor, role), False, False
+        result = previous.result or {}
+        if result and role != Role.DM:
+            result = {key: value for key, value in result.items() if key not in ("armorClass", "hpLost", "tempHpLost")}
+        return {**map_view(db, board, actor, role), **({"attack": result} if result else {})}, []
     was_published = board.published
     changed = True
+    result = None
+    related = None
     if action == "move":
         changed = move_token(db, board, actor, role, payload, expected)
     else:
@@ -292,8 +373,31 @@ def command(db: Session, campaign_id: UUID, map_id: UUID, actor: User, operation
                 add_token(db, board, payload["kind"], payload["subjectId"])
             case "remove_token":
                 db.delete(get_token(db, board, uuid_value(payload["tokenId"])))
+            case "save_attack_profile" | "remove_attack_profile":
+                token = get_token(db, board, uuid_value(payload["tokenId"]))
+                if action == "save_attack_profile":
+                    map_combat.save_profile(db, token, payload)
+                else:
+                    map_combat.remove_profile(db, token, payload)
+                related = MapToken.character_id == token.character_id if token.character_id else MapToken.monster_id == token.monster_id
+            case "attack" | "set_token_hp":
+                encounter = get_encounter(db, campaign_id, board.encounter_id, lock=True) if board.encounter_id else None
+                token = get_token(db, board, uuid_value(payload["tokenId"]))
+                if action == "attack":
+                    target = get_token(db, board, uuid_value(payload["targetId"]))
+                    result = map_combat.resolve_attack(db, board, actor, role, token, target, encounter, payload, operation_id)
+                else:
+                    target = token
+                    map_combat.set_token_hp(db, target, encounter, payload["current"])
+                if target.character_id:
+                    related = MapToken.character_id == target.character_id
+                elif target.participant_id:
+                    related = MapToken.participant_id == target.participant_id
     if changed:
         board.revision += 1
-    db.add(MapOperation(map_id=map_id, actor_id=actor.id, operation_id=operation_id, inputs=inputs))
+    db.add(MapOperation(map_id=map_id, actor_id=actor.id, operation_id=operation_id, inputs=inputs, result=result))
     db.flush()
-    return map_view(db, board, actor, role), changed, was_published or board.published
+    affected = [(map_id, was_published or board.published)] if changed else []
+    if related is not None:
+        affected.extend(entry for entry in maps_with_tokens(db, campaign_id, related) if entry[0] != map_id)
+    return {**map_view(db, board, actor, role), **({"attack": result} if result else {})}, affected

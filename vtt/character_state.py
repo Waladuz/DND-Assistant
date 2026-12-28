@@ -2,19 +2,33 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .inventory import requests_view
-from .models import Character, CharacterEvent, SlotOverride, User
-from .rules import HIT_DICE, class_key, default_slots
+from .models import Campaign, Character, CharacterEvent, SlotOverride, User
+from .rulebooks import RULEBOOKS, Rulebook
+from .rules import HIT_DICE, class_key
+
+
+def apply_damage(character: Character, damage: int) -> tuple[int, int]:
+    absorbed = min(damage, character.temp_hp)
+    lost = min(damage - absorbed, character.hp_current)
+    character.temp_hp -= absorbed
+    character.hp_current -= lost
+    return lost, absorbed
+
+
+def character_rulebook(db: Session, character: Character) -> Rulebook:
+    return RULEBOOKS[db.get(Campaign, character.campaign_id).ruleset_code]
 
 
 def slot_limits(db: Session, character: Character) -> list[int]:
     override = db.get(SlotOverride, character.id)
-    return override.limits if override else default_slots(character.class_name, character.level)
+    return override.limits if override else character_rulebook(db, character).spell_slots(character.class_name, character.level)
 
 
 def resources_view(db: Session, character: Character) -> dict:
     die = HIT_DICE.get(class_key(character.class_name))
     return {
         "tempHp": character.temp_hp,
+        "shortRestMinimumHp": character_rulebook(db, character).short_rest_minimum_hp,
         "conditions": character.conditions,
         "slots": [
             {"level": level, "maximum": maximum, "remaining": max(0, maximum - spent)}

@@ -4,17 +4,18 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from .campaigns import campaign_view, require_membership
+from .campaigns import campaign_view, require_membership, require_ruleset
+from .catalog import CATALOG_MODELS, catalog_scope, catalog_view
+from .character_options import class_selection, class_skills, optional_name, options_view
 from .errors import VttError, invalid, not_found
 from .identity import validated_label
 from .legacy_snapshot import pg_text
-from .models import Campaign, Character, CharacterStat, Encounter, ItemDefinition, Membership, Monster, MonsterAction, Role, SpellDefinition, User
-from .play import integer
-from .rules import ability_modifier
+from .models import Campaign, Character, CharacterStat, Encounter, Membership, Monster, MonsterAction, Role, User
+from .play import INTEGER_MAX, INTEGER_MIN, integer
+from .rulebooks import LEGACY
+from .rules import ABILITIES, ability_modifier
 
-ABILITIES = ("strength", "dexterity", "constitution", "intelligence", "wisdom", "charisma")
 ITEM_CATEGORIES = ("weapon", "armor", "tool", "replenishable", "other")
-CATALOG_MODELS = {"items": ItemDefinition, "spells": SpellDefinition}
 
 
 def revision_check(row, expected: int) -> None:
@@ -30,17 +31,18 @@ def text_field(value, maximum: int, label: str) -> str | None:
     return value.strip() or None
 
 
-def create_campaign(db: Session, actor: User, campaign_id: UUID, name) -> dict:
+def create_campaign(db: Session, actor: User, campaign_id: UUID, name, ruleset_code=LEGACY) -> dict:
     if not actor.is_admin:
         raise VttError(403, "forbidden", "Neue Kampagnen kann das Betriebskonto anlegen.")
     name = validated_label(name, "Der Kampagnenname", 100)
+    require_ruleset(ruleset_code)
     campaign = db.scalar(insert(Campaign).values(
-        id=campaign_id, slug=f"web-{campaign_id.hex}", name=name, ruleset_code="legacy",
+        id=campaign_id, slug=f"web-{campaign_id.hex}", name=name, ruleset_code=ruleset_code,
     ).on_conflict_do_nothing(index_elements=[Campaign.id]).returning(Campaign))
     if campaign is None:
         require_membership(db, campaign_id, actor.id, dm=True)
         campaign = db.get(Campaign, campaign_id)
-        if campaign.name != name:
+        if (campaign.name, campaign.ruleset_code) != (name, ruleset_code):
             raise VttError(409, "operation_conflict", "Die Kampagne wurde bereits mit anderen Werten angelegt.")
     else:
         db.add(Membership(campaign_id=campaign.id, user_id=actor.id, role=Role.DM))
@@ -72,8 +74,10 @@ def dashboard(db: Session, campaign_id: UUID, actor: User) -> dict:
                             .order_by(Character.name, Character.id)).all()
     return {
         "campaign": {**campaign_view(campaign, Role.DM), "revision": campaign.revision},
+        **options_view(campaign.ruleset_code),
         "characters": [
-            {"id": str(char.id), "kind": char.kind, "name": char.name, "level": char.level, "className": char.class_name}
+            {"id": str(char.id), "kind": char.kind, "name": char.name, "level": char.level,
+             "className": char.class_name, "active": char.active}
             for char in characters
         ],
         "encounters": [encounter_summary(item) for item in encounters],
@@ -87,16 +91,26 @@ def create_character(db: Session, campaign_id: UUID, actor: User, character_id: 
         raise invalid("Wähle einen Spielercharakter oder einen NSC.")
     name = validated_label(data["name"], "Der Charaktername", 120)
     hp = integer(data["hpMax"], 1, 9999, "Trefferpunkte")
+    level = integer(data["level"], 1, 20, "Stufe")
+    campaign = db.get(Campaign, campaign_id, with_for_update={"read": True})
+    class_name, subclass = class_selection(campaign.ruleset_code, kind, level, data["className"], data.get("subclassCode"))
     abilities = data["abilities"]
     if not isinstance(abilities, dict) or set(abilities) != set(ABILITIES):
         raise invalid("Gib Werte für die sechs Attribute ein.")
     scores = {key: integer(value, 1, 40, "Attribut") for key, value in abilities.items()}
+    initiative = data.get("initiative")
+    speed = data.get("speed")
+    experience = data.get("experience")
     values = {
         "campaign_id": campaign_id, "name": name, "kind": kind, "hp_max": hp,
-        "class_name": text_field(data["className"], 100, "Klasse"), "species": text_field(data["species"], 100, "Spezies"),
-        "level": integer(data["level"], 1, 20, "Stufe"),
+        "class_name": class_name, "subclass_code": subclass,
+        "class_skills": class_skills(campaign.ruleset_code, class_name, data.get("classSkills", [])),
+        "species": optional_name(data["species"], "Die Spezies"), "level": level,
         "base_ac": integer(data["armorClass"], 0, 100, "Rüstungsklasse"),
-        "initiative": ability_modifier(scores["dexterity"]),
+        "initiative": ability_modifier(scores["dexterity"]) if initiative is None
+        else integer(initiative, INTEGER_MIN, INTEGER_MAX, "Initiative"),
+        "speed": None if speed is None else integer(speed, 0, 9999, "Bewegungsrate"),
+        "experience": None if experience is None else integer(experience, 0, INTEGER_MAX, "Erfahrung"),
     }
     inserted = db.scalar(insert(Character).values(id=character_id, hp_current=hp, **values)
                          .on_conflict_do_nothing(index_elements=[Character.id]).returning(Character.id))
@@ -141,10 +155,11 @@ def library_list(db: Session, campaign_id: UUID, actor: User, kind: str, query: 
         raise not_found()
     if len(query) > 120 or (query and not query.isprintable()):
         raise invalid("Gib einen Suchtext mit maximal 120 Zeichen ein.")
-    statement = select(model.id, model.name).where(model.campaign_id == campaign_id)
+    scope = model.campaign_id == campaign_id if kind == "monsters" else catalog_scope(model, campaign_id, prefer_local=True)
+    statement = select(model.id, model.name, model.campaign_id).where(scope)
     if query:
         statement = statement.where(model.name.icontains(query, autoescape=True))
-    return [{"id": str(row.id), "name": row.name}
+    return [{"id": str(row.id), "name": row.name, "fromSharedCatalog": row.campaign_id != campaign_id}
             for row in db.execute(statement.order_by(model.name, model.id))]
 
 
@@ -157,14 +172,6 @@ def get_library_record(db: Session, campaign_id: UUID, kind: str, record_id: UUI
     if record is None:
         raise not_found()
     return record
-
-
-def catalog_view(record: ItemDefinition | SpellDefinition) -> dict:
-    data = {"id": str(record.id), "name": record.name, "revision": record.revision}
-    if isinstance(record, ItemDefinition):
-        return {**data, "category": record.category}
-    return {**data, "level": record.level, "school": record.school, "castingTime": record.casting_time,
-            "range": record.range_text, "duration": record.duration, "description": record.description}
 
 
 def library_values(kind: str, data: dict) -> tuple[dict, list[dict]]:
@@ -213,7 +220,7 @@ def save_library(db: Session, campaign_id: UUID, actor: User, kind: str, record_
                 kind == "monsters" and action_views(db, record_id) != actions
             ):
                 raise VttError(409, "operation_conflict", "Der Datensatz wurde bereits mit anderen Werten angelegt.")
-            return monster_view(db, prior) if kind == "monsters" else catalog_view(prior)
+            return monster_view(db, prior) if kind == "monsters" else catalog_view(prior, campaign_id)
     else:
         record = get_library_record(db, campaign_id, kind, record_id, lock=True)
         revision_check(record, revision)
@@ -226,4 +233,4 @@ def save_library(db: Session, campaign_id: UUID, actor: User, kind: str, record_
         db.execute(insert(MonsterAction), [
             {"monster_id": record_id, "position": position, **action} for position, action in enumerate(actions, 1)
         ])
-    return monster_view(db, record) if kind == "monsters" else catalog_view(record)
+    return monster_view(db, record) if kind == "monsters" else catalog_view(record, campaign_id)

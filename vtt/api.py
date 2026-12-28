@@ -4,11 +4,12 @@ from uuid import UUID
 from flask import Blueprint, current_app, jsonify, request, send_file
 from sqlalchemy import select
 
-from . import campaigns, characters, dm, encounters, identity, journal, maps, play
+from . import advancement, campaign_settings, campaigns, catalog, characters, dm, encounters, identity, journal, maps, play
 from .errors import VttError, invalid, not_found
 from .map_images import MAX_UPLOAD, decode_map, decode_portrait
 from .map_stream import notify_map, notify_map_access
-from .models import ItemDefinition, MapImage, Role
+from .models import Campaign, MapImage, Role
+from .rulebooks import LEGACY, SRD_2024
 
 api = Blueprint("api", __name__, url_prefix="/api/v1")
 COOKIE_NAME = "vtt_session"
@@ -166,6 +167,30 @@ def show_character(campaign_id: UUID, character_id: UUID):
         return jsonify(characters.character_sheet(db, campaign_id, character_id, user_for(db)))
 
 
+@api.delete("/campaigns/<uuid:campaign_id>/characters/<uuid:character_id>")
+def delete_character(campaign_id: UUID, character_id: UUID):
+    with database().begin() as db:
+        actor = user_for(db, write=True)
+        data = json_fields("expectedRevision")
+        revision = play.integer(data["expectedRevision"], 0, 2_147_483_647, "Revision")
+        characters.delete_character(db, campaign_id, character_id, actor, revision)
+    return "", 204
+
+
+@api.post("/campaigns/<uuid:campaign_id>/characters/<uuid:character_id>/level-up/preview")
+def preview_level_up(campaign_id: UUID, character_id: UUID):
+    with database()() as db:
+        actor = user_for(db, write=True)
+        character, role = characters.accessible_character(db, campaign_id, character_id, actor, snapshot=True)
+        if role != Role.DM and (role != Role.PLAYER or db.get(Campaign, campaign_id).ruleset_code != SRD_2024):
+            raise VttError(403, "forbidden", "Für diese Figur steht dir keine Vorschau zur Verfügung.")
+        if not character.active:
+            raise VttError(409, "character_inactive", "Dieser Charakter ist deaktiviert.")
+        data = json_fields("roll", "subclassCode", "expectedRevision", optional=("abilityIncreases",))
+        dm.revision_check(character, play.integer(data["expectedRevision"], 0, 2_147_483_647, "Revision"))
+        return jsonify(advancement.preview(db, character, data))
+
+
 @api.patch("/campaigns/<uuid:campaign_id>/characters/<uuid:character_id>/hp")
 def change_hp(campaign_id: UUID, character_id: UUID):
     with database().begin() as db:
@@ -181,6 +206,9 @@ def change_hp(campaign_id: UUID, character_id: UUID):
         except ValueError:
             raise invalid("Die Vorgangs-ID muss eine UUID sein.") from None
         result = characters.change_hp(db, campaign_id, character_id, user, current_hp, revision, operation_id)
+        affected = maps.maps_for_character(db, campaign_id, character_id)
+    for map_id, shared in affected:
+        notify_map(map_id, shared)
     return jsonify(result)
 
 
@@ -193,6 +221,9 @@ def character_action(campaign_id: UUID, character_id: UUID):
             db, campaign_id, character_id, actor, data["action"], data["payload"],
             play.integer(data["expectedRevision"], 0, 2_147_483_647, "Revision"), play.uuid_value(data["operationId"]),
         )
+        affected = maps.maps_for_character(db, campaign_id, character_id) if data["action"] != "roll" else []
+    for map_id, shared in affected:
+        notify_map(map_id, shared)
     return jsonify(result)
 
 
@@ -201,14 +232,17 @@ def search_catalog(campaign_id: UUID, character_id: UUID):
     with database()() as db:
         _, role = characters.accessible_character(db, campaign_id, character_id, user_for(db))
         if role == Role.SPECTATOR:
-            raise VttError(403, "forbidden", "Der Gastzugriff erlaubt keinen Zugriff auf den Gegenstandskatalog.")
+            raise VttError(403, "forbidden", "Der Gastzugriff erlaubt keinen Zugriff auf den Katalog.")
+        model = catalog.CATALOG_MODELS.get(request.args.get("kind", "items"))
+        if model is None:
+            raise not_found()
         term = request.args.get("q", "").strip()
         if not 2 <= len(term) <= 80 or not term.isprintable():
-            raise invalid("Gib mindestens zwei Zeichen für die Gegenstandssuche ein.")
-        items = db.scalars(select(ItemDefinition).where(
-            ItemDefinition.campaign_id == campaign_id, ItemDefinition.name.icontains(term, autoescape=True),
-        ).order_by(ItemDefinition.name, ItemDefinition.id).limit(30))
-        return jsonify([{"id": str(item.id), "name": item.name, "category": item.category} for item in items])
+            raise invalid("Gib einen Suchtext mit 2 bis 80 Zeichen ein.")
+        records = db.scalars(select(model).where(catalog.catalog_scope(model, campaign_id, prefer_local=True),
+                                                  model.name.icontains(term, autoescape=True))
+                             .order_by(model.name, model.id).limit(30))
+        return jsonify([catalog.catalog_view(record, campaign_id) for record in records])
 
 
 @api.put("/campaigns/<uuid:campaign_id>/characters/<uuid:character_id>/item-requests/<uuid:request_id>")
@@ -261,12 +295,19 @@ def update_topic_visibility(campaign_id: UUID, topic_id: UUID):
     return jsonify(topic)
 
 
+@api.get("/rulesets")
+def list_rulesets():
+    with database()() as db:
+        user_for(db)
+        return jsonify(campaigns.list_rulesets(db))
+
+
 @api.post("/campaigns")
 def create_campaign():
     with database().begin() as db:
         actor = user_for(db, write=True)
-        data = json_fields("id", "name")
-        campaign = dm.create_campaign(db, actor, play.uuid_value(data["id"]), data["name"])
+        data = json_fields("id", "name", optional=("rulesetCode",))
+        campaign = dm.create_campaign(db, actor, play.uuid_value(data["id"]), data["name"], data.get("rulesetCode", LEGACY))
     return jsonify(campaign), 201
 
 
@@ -286,11 +327,43 @@ def rename_campaign(campaign_id: UUID):
     return jsonify(result)
 
 
+@api.post("/campaigns/<uuid:campaign_id>/dm/ruleset/preview")
+def preview_campaign_ruleset(campaign_id: UUID):
+    with database()() as db:
+        actor = user_for(db, write=True)
+        data = json_fields("rulesetCode", "expectedRevision")
+        return jsonify(campaign_settings.preview_ruleset_change(
+            db, campaign_id, actor, data["rulesetCode"], play.integer(data["expectedRevision"], 0, 2_147_483_647, "Revision"),
+        ))
+
+
+@api.put("/campaigns/<uuid:campaign_id>/dm/ruleset")
+def change_campaign_ruleset(campaign_id: UUID):
+    with database().begin() as db:
+        actor = user_for(db, write=True)
+        data = json_fields("rulesetCode", "expectedRevision", "characterRevisions")
+        result = campaign_settings.change_ruleset(db, campaign_id, actor, data["rulesetCode"],
+                                                  play.integer(data["expectedRevision"], 0, 2_147_483_647, "Revision"),
+                                                  data["characterRevisions"])
+    return jsonify(result)
+
+
+@api.put("/campaigns/<uuid:campaign_id>/dm/catalog-share")
+def share_campaign_catalog(campaign_id: UUID):
+    with database().begin() as db:
+        actor = user_for(db, write=True)
+        data = json_fields("shared", "expectedRevision")
+        result = campaign_settings.set_catalog_share(db, campaign_id, actor, play.boolean(data["shared"]),
+                                                      play.integer(data["expectedRevision"], 0, 2_147_483_647, "Revision"))
+    return jsonify(result)
+
+
 @api.post("/campaigns/<uuid:campaign_id>/characters")
 def create_character(campaign_id: UUID):
     with database().begin() as db:
         actor = user_for(db, write=True)
-        data = json_fields("id", "name", "kind", "className", "species", "level", "hpMax", "armorClass", "abilities")
+        data = json_fields("id", "name", "kind", "className", "species", "level", "hpMax", "armorClass", "abilities",
+                           optional=("subclassCode", "initiative", "speed", "experience", "classSkills"))
         character_id = dm.create_character(db, campaign_id, actor, play.uuid_value(data["id"]), data)
     return jsonify(id=str(character_id)), 201
 
@@ -306,8 +379,11 @@ def show_library_record(campaign_id: UUID, kind: str, record_id: UUID):
     with database()() as db:
         actor = user_for(db)
         campaigns.require_membership(db, campaign_id, actor.id, dm=True)
+        model = catalog.CATALOG_MODELS.get(kind)
+        if model is not None:
+            return jsonify(catalog.catalog_view(catalog.catalog_record(db, campaign_id, model, record_id), campaign_id))
         item = dm.get_library_record(db, campaign_id, kind, record_id)
-        return jsonify(dm.monster_view(db, item) if kind == "monsters" else dm.catalog_view(item))
+        return jsonify(dm.monster_view(db, item))
 
 
 LIBRARY_FIELDS = {
@@ -356,6 +432,9 @@ def encounter_command(campaign_id: UUID, encounter_id: UUID):
         result = encounters.command(db, campaign_id, encounter_id, actor, play.uuid_value(data["operationId"]),
                                     play.integer(data["expectedRevision"], 0, 2_147_483_647, "Revision"),
                                     data["action"], data["payload"])
+        affected = maps.maps_for_encounter(db, campaign_id, encounter_id) if data["action"] in ("remove", "monster_hp") else []
+    for map_id, shared in affected:
+        notify_map(map_id, shared)
     return jsonify(result)
 
 
@@ -427,9 +506,9 @@ def map_command(campaign_id: UUID, map_id: UUID):
     with database().begin() as db:
         user = user_for(db, write=True)
         data = json_fields("operationId", "expectedRevision", "action", "payload")
-        result, changed, shared = maps.command(db, campaign_id, map_id, user, play.uuid_value(data["operationId"]),
-                                              play.integer(data["expectedRevision"], 0, 2_147_483_647, "Revision"),
-                                              data["action"], data["payload"])
-    if changed:
-        notify_map(map_id, shared)
+        result, affected = maps.command(db, campaign_id, map_id, user, play.uuid_value(data["operationId"]),
+                                        play.integer(data["expectedRevision"], 0, 2_147_483_647, "Revision"),
+                                        data["action"], data["payload"])
+    for affected_id, shared in affected:
+        notify_map(affected_id, shared)
     return jsonify(result)

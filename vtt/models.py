@@ -45,14 +45,37 @@ class AuthLimit(Base):
     attempts: Mapped[int]
 
 
+class RulesetVersion(Base):
+    __tablename__ = "ruleset_versions"
+    __table_args__ = (UniqueConstraint("edition", "version"),)
+
+    code: Mapped[str] = mapped_column(String(32), primary_key=True)
+    edition: Mapped[str] = mapped_column(String(16))
+    version: Mapped[str] = mapped_column(String(16))
+    source_url: Mapped[str | None] = mapped_column(Text)
+    license_code: Mapped[str | None] = mapped_column(String(32))
+
+
 class Campaign(Base):
     __tablename__ = "campaigns"
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     slug: Mapped[str] = mapped_column(String(40), unique=True)
     name: Mapped[str] = mapped_column(String(100))
-    ruleset_code: Mapped[str] = mapped_column(String(32))
+    ruleset_code: Mapped[str] = mapped_column(ForeignKey("ruleset_versions.code"))
     revision: Mapped[int] = mapped_column(server_default="0")
+    catalog_shared: Mapped[bool] = mapped_column(server_default="false")
+
+
+class CampaignRulesetChange(Base):
+    __tablename__ = "campaign_ruleset_changes"
+
+    campaign_id: Mapped[UUID] = mapped_column(ForeignKey("campaigns.id"), primary_key=True)
+    revision: Mapped[int] = mapped_column(primary_key=True)
+    previous_code: Mapped[str] = mapped_column(ForeignKey("ruleset_versions.code"))
+    ruleset_code: Mapped[str] = mapped_column(ForeignKey("ruleset_versions.code"))
+    actor_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Membership(Base):
@@ -91,6 +114,7 @@ class Character(Base):
         CheckConstraint("revision >= 0", name="revision"),
         CheckConstraint("level IS NULL OR level BETWEEN 1 AND 20", name="level"),
         CheckConstraint("kind IN ('pc', 'npc')", name="kind"),
+        CheckConstraint("cardinality(class_skills) <= 4 AND array_position(class_skills, NULL) IS NULL", name="class_skills"),
         CheckConstraint("temp_hp >= 0 AND hit_dice_spent BETWEEN 0 AND COALESCE(level, 0)", name="resources"),
         CheckConstraint(
             "cardinality(spent_slots) = 9 AND array_position(spent_slots, NULL) IS NULL AND 0 <= ALL(spent_slots)",
@@ -102,7 +126,10 @@ class Character(Base):
     campaign_id: Mapped[UUID] = mapped_column(ForeignKey("campaigns.id"))
     name: Mapped[str] = mapped_column(Text)
     kind: Mapped[str] = mapped_column(String(3), server_default="pc")
+    active: Mapped[bool] = mapped_column(server_default="true")
     class_name: Mapped[str | None] = mapped_column(Text)
+    class_skills: Mapped[list[str]] = mapped_column(ARRAY(String(28)), server_default="{}")
+    subclass_code: Mapped[str | None] = mapped_column(String(32))
     species: Mapped[str | None] = mapped_column(Text)
     background: Mapped[str | None] = mapped_column(Text)
     level: Mapped[int | None]
@@ -143,12 +170,17 @@ class CharacterStat(Base):
 
 class ItemDefinition(Base):
     __tablename__ = "item_definitions"
-    __table_args__ = (UniqueConstraint("campaign_id", "id"),)
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "id"),
+        UniqueConstraint("campaign_id", "catalog_source_id", name="uq_item_definitions_campaign_catalog_source"),
+    )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     campaign_id: Mapped[UUID] = mapped_column(ForeignKey("campaigns.id"))
+    catalog_source_id: Mapped[UUID | None] = mapped_column(ForeignKey("item_definitions.id"))
     name: Mapped[str] = mapped_column(Text)
     category: Mapped[str] = mapped_column(String(24))
+    combat_data: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     revision: Mapped[int] = mapped_column(server_default="0")
 
 
@@ -174,11 +206,13 @@ class SpellDefinition(Base):
     __tablename__ = "spell_definitions"
     __table_args__ = (
         UniqueConstraint("campaign_id", "id"),
+        UniqueConstraint("campaign_id", "catalog_source_id", name="uq_spell_definitions_campaign_catalog_source"),
         CheckConstraint("level BETWEEN 0 AND 9", name="level"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     campaign_id: Mapped[UUID] = mapped_column(ForeignKey("campaigns.id"))
+    catalog_source_id: Mapped[UUID | None] = mapped_column(ForeignKey("spell_definitions.id"))
     name: Mapped[str] = mapped_column(Text)
     level: Mapped[int]
     school: Mapped[str | None] = mapped_column(Text)
@@ -186,6 +220,7 @@ class SpellDefinition(Base):
     range_text: Mapped[str | None] = mapped_column(Text)
     duration: Mapped[str | None] = mapped_column(Text)
     description: Mapped[str | None] = mapped_column(Text)
+    combat_data: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     revision: Mapped[int] = mapped_column(server_default="0")
 
 
@@ -544,8 +579,15 @@ class MapToken(Base):
                              name="fk_map_tokens_character"),
         ForeignKeyConstraint(("campaign_id", "monster_id"), ("monsters.campaign_id", "monsters.id"),
                              name="fk_map_tokens_monster"),
+        UniqueConstraint("map_id", "participant_id", name="uq_map_tokens_participant"),
         CheckConstraint("(character_id IS NULL) <> (monster_id IS NULL)", name="subject"),
         CheckConstraint("x >= 0 AND y >= 0 AND revision >= 0", name="position"),
+        CheckConstraint(
+            "(monster_id IS NULL AND hp_current IS NULL AND hp_max IS NULL AND participant_id IS NULL) OR "
+            "(monster_id IS NOT NULL AND hp_max IS NOT NULL AND hp_current IS NOT NULL "
+            "AND hp_max BETWEEN 1 AND 9999 AND hp_current BETWEEN 0 AND hp_max)",
+            name="monster_health",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -553,6 +595,9 @@ class MapToken(Base):
     map_id: Mapped[UUID] = mapped_column(index=True)
     character_id: Mapped[UUID | None]
     monster_id: Mapped[UUID | None]
+    participant_id: Mapped[UUID | None] = mapped_column(ForeignKey("encounter_participants.id", ondelete="SET NULL"), index=True)
+    hp_current: Mapped[int | None]
+    hp_max: Mapped[int | None]
     name: Mapped[str] = mapped_column(Text)
     x: Mapped[int]
     y: Mapped[int]
@@ -566,3 +611,40 @@ class MapOperation(Base):
     actor_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), primary_key=True)
     operation_id: Mapped[UUID] = mapped_column(primary_key=True)
     inputs: Mapped[dict] = mapped_column(JSONB)
+    result: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+
+
+class AttackProfile(Base):
+    __tablename__ = "attack_profiles"
+    __table_args__ = (
+        ForeignKeyConstraint(("campaign_id", "character_id"), ("characters.campaign_id", "characters.id"),
+                             name="fk_attack_profiles_character", ondelete="CASCADE"),
+        ForeignKeyConstraint(("campaign_id", "monster_id"), ("monsters.campaign_id", "monsters.id"),
+                             name="fk_attack_profiles_monster", ondelete="CASCADE"),
+        ForeignKeyConstraint(("campaign_id", "item_id"), ("item_definitions.campaign_id", "item_definitions.id"),
+                             name="fk_attack_profiles_item"),
+        ForeignKeyConstraint(("campaign_id", "spell_id"), ("spell_definitions.campaign_id", "spell_definitions.id"),
+                             name="fk_attack_profiles_spell"),
+        CheckConstraint("(character_id IS NULL) <> (monster_id IS NULL)", name="subject"),
+        CheckConstraint("kind IN ('weapon', 'spell', 'ability')", name="kind"),
+        CheckConstraint(
+            "(item_id IS NULL OR (kind = 'weapon' AND character_id IS NOT NULL)) AND "
+            "(spell_id IS NULL OR (kind = 'spell' AND character_id IS NOT NULL))",
+            name="catalog_source",
+        ),
+        CheckConstraint("attack_bonus BETWEEN -99 AND 99 AND range_cells BETWEEN 1 AND 1024 AND revision >= 0",
+                        name="values"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    campaign_id: Mapped[UUID]
+    character_id: Mapped[UUID | None] = mapped_column(index=True)
+    monster_id: Mapped[UUID | None] = mapped_column(index=True)
+    item_id: Mapped[UUID | None]
+    spell_id: Mapped[UUID | None]
+    name: Mapped[str] = mapped_column(String(120))
+    kind: Mapped[str] = mapped_column(String(8))
+    attack_bonus: Mapped[int]
+    damage_expression: Mapped[str] = mapped_column(String(16))
+    range_cells: Mapped[int]
+    revision: Mapped[int] = mapped_column(server_default="0")

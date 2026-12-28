@@ -28,7 +28,7 @@ def main():
             fixture = Path(directory) / "browser.sqlite"
             create_legacy_fixture(fixture)
             with factory.begin() as db:
-                user = create_user(db, f"dm-{run}", "Test-Spielleitung", os.environ["VTT_E2E_PASSWORD"])
+                user = create_user(db, f"dm-{run}", "Test-Spielleitung", os.environ["VTT_E2E_PASSWORD"], is_admin=True)
                 campaign = Campaign(slug=f"browser-{run}", name=f"Nebelpfad {run}", ruleset_code="legacy")
                 db.add(campaign)
                 db.flush()

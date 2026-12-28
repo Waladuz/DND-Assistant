@@ -1,8 +1,8 @@
 import { useState, type FormEvent } from "react";
-import { api, errorMessage, type CharacterSheet } from "./api";
+import { api, errorMessage, type CharacterSheet, type LibraryEntry } from "./api";
 import { Alert, EmptyState } from "./ui";
 
-export type RunAction = (action: string, payload: object) => Promise<boolean>;
+export type RunAction = (action: string, payload: object, expectedRevision?: number) => Promise<boolean>;
 
 export const conditionNames: Record<string, string> = {
   blinded: "Blind", charmed: "Bezaubert", deafened: "Taub", frightened: "Verängstigt",
@@ -19,7 +19,8 @@ export function Actions({ sheet, run, busy }: { sheet: CharacterSheet; run: RunA
   const hitDice = sheet.play.hitDice;
   const remainingDice = hitDice?.remaining ?? 0;
   const hasConstitution = sheet.abilities.constitution !== undefined;
-  const canSpendDice = remainingDice > 0 && hasConstitution;
+  const shortRestBlocked = sheet.hp.current < sheet.play.shortRestMinimumHp;
+  const canSpendDice = remainingDice > 0 && hasConstitution && !shortRestBlocked;
 
   function numberAction(event: FormEvent<HTMLFormElement>, action: string, key: string) {
     event.preventDefault();
@@ -69,14 +70,17 @@ export function Actions({ sheet, run, busy }: { sheet: CharacterSheet; run: RunA
       </form>
       <h2 className="section-title action-section-title">Rast</h2>
       <p className="source-note" id="hit-dice-hint">
-        {hitDice === null ? "Für diese Klasse fehlt die Zuordnung der Trefferwürfel."
+        {shortRestBlocked ? "Für eine kurze Rast brauchst du zu Beginn mindestens 1 TP."
+          : hitDice === null ? "Für diese Klasse fehlt die Zuordnung der Trefferwürfel."
           : !hasConstitution ? "Für die Heilung mit Trefferwürfeln fehlt der Konstitutionswert."
           : `${remainingDice} W${hitDice.sides} verfügbar`}
       </p>
       <form className="inline-form" onSubmit={(event) => numberAction(event, "short_rest", "dice")}>
         {canSpendDice && <label>Trefferwürfel einsetzen<input key={remainingDice} type="number" name="dice"
           min={0} max={remainingDice} defaultValue={0} aria-describedby="hit-dice-hint" required /></label>}
-        <button className="button secondary" disabled={busy}>{canSpendDice ? "Kurze Rast" : "Kurze Rast ohne Trefferwürfel"}</button>
+        <button className="button secondary" disabled={busy || shortRestBlocked}>
+          {canSpendDice || shortRestBlocked ? "Kurze Rast" : "Kurze Rast ohne Trefferwürfel"}
+        </button>
       </form>
       {confirmRest ? <div className="form-actions">
         <button className="button primary" type="button" disabled={busy} onClick={() => {
@@ -88,11 +92,17 @@ export function Actions({ sheet, run, busy }: { sheet: CharacterSheet; run: RunA
   </div>;
 }
 
-export function InventoryRequestForm({ path, run, busy }: { path: string; run: RunAction; busy: boolean }) {
-  const [results, setResults] = useState<{ id: string; name: string; category: string }[]>();
-  const [item, setItem] = useState("");
+type CatalogMatch = LibraryEntry & { level?: number; description?: string | null };
+
+export function CharacterCatalog({ path, run, busy, kind, canAssign = false }: {
+  path: string; run: RunAction; busy: boolean; kind: "items" | "spells"; canAssign?: boolean;
+}) {
+  const [results, setResults] = useState<CatalogMatch[]>();
+  const [selected, setSelected] = useState("");
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState("");
+  const isItem = kind === "items";
+  const record = results?.find((entry) => entry.id === selected);
 
   async function search(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -100,8 +110,9 @@ export function InventoryRequestForm({ path, run, busy }: { path: string; run: R
     setSearching(true);
     setError("");
     try {
-      setResults(await api(`${path}/catalog?q=${encodeURIComponent(query)}`));
-      setItem("");
+      const filter = isItem ? "" : "&kind=spells";
+      setResults(await api(`${path}/catalog?q=${encodeURIComponent(query)}${filter}`));
+      setSelected("");
     } catch (failure) {
       setError(errorMessage(failure));
     } finally {
@@ -110,25 +121,40 @@ export function InventoryRequestForm({ path, run, busy }: { path: string; run: R
   }
 
   return <section className="panel">
-    <h2 className="section-title">Gegenstand anfragen</h2>
+    <h2 className="section-title">{isItem ? "Gegenstand anfragen" : "Zauberkatalog"}</h2>
     <form className="inline-form" onSubmit={search}>
       <label>Katalog durchsuchen<input name="query" type="search" minLength={2} maxLength={80} required /></label>
       <button className="button secondary" disabled={busy || searching}>Suchen</button>
     </form>
     {error && <Alert>{error}</Alert>}
-    {results?.length === 0 && <EmptyState>Keine Treffer im Kampagnenkatalog.</EmptyState>}
+    {results?.length === 0 && <EmptyState>Keine Treffer im Katalog.</EmptyState>}
     {!!results?.length && <form className="inline-form" onSubmit={(event) => {
       event.preventDefault();
-      const quantity = Number(new FormData(event.currentTarget).get("quantity"));
-      void run("request_item", { itemId: item, quantity });
+      if (!selected || busy || searching) return;
+      if (isItem) {
+        const quantity = Number(new FormData(event.currentTarget).get("quantity"));
+        void run("request_item", { itemId: selected, quantity });
+      } else if (canAssign) {
+        void run("assign_spell", { spellId: selected }).then((success) => { if (success) setSelected(""); });
+      }
     }}>
-      <label>Gegenstand<select aria-label="Gegenstand" value={item} onChange={(event) => setItem(event.target.value)} required>
+      <label>{isItem ? "Gegenstand" : "Zauber"}<select aria-label={isItem ? "Gegenstand" : "Zauber"}
+        value={selected} disabled={busy || searching} onChange={(event) => setSelected(event.target.value)} required>
         <option value="">Auswählen</option>
-        {results.map((result) => <option key={result.id} value={result.id}>{result.name}</option>)}
+        {results.map((result) => <option key={result.id} value={result.id}>
+          {result.name}{result.fromSharedCatalog ? " · gemeinsam" : ""}
+        </option>)}
       </select></label>
-      <label className="quantity">Menge<input type="number" name="quantity" defaultValue={1} min={1} max={999} required /></label>
-      <button className="button primary" disabled={busy || !item}>Anfragen</button>
+      {isItem && <label className="quantity">Menge<input type="number" name="quantity" defaultValue={1}
+        min={1} max={999} required /></label>}
+      {(isItem || canAssign) && <button className="button primary" disabled={busy || searching || !selected}>
+        {isItem ? "Anfragen" : "Zauber zuordnen"}
+      </button>}
     </form>}
+    {!isItem && record && <div className="spell-content">
+      <p className="source-note">{record.level === 0 ? "Zaubertrick" : `Grad ${record.level}`}</p>
+      {record.description && <p>{record.description}</p>}
+    </div>}
   </section>;
 }
 
@@ -147,7 +173,7 @@ export function SlotControls({ sheet, run, busy }: { sheet: CharacterSheet; run:
         </div>}
       </li>)}
     </ul> : <EmptyState>Für diesen Charakter sind keine Zauberplätze hinterlegt.</EmptyState>}
-    {sheet.campaign.role === "DM" && <details className="slot-override">
+    {sheet.campaign.role === "DM" && sheet.active && <details className="slot-override">
       <summary>Platzlimits bearbeiten</summary>
       <form onSubmit={(event) => {
         event.preventDefault();

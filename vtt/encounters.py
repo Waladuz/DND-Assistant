@@ -1,6 +1,6 @@
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -9,7 +9,7 @@ from .campaigns import require_membership
 from .dm import action_views, encounter_summary, revision_check
 from .errors import VttError, invalid, not_found
 from .identity import validated_label
-from .models import Character, Encounter, EncounterOperation, Monster, Participant, User
+from .models import Character, Encounter, EncounterOperation, MapToken, Monster, Participant, User
 from .play import integer, uuid_value
 
 COMMANDS = {
@@ -42,7 +42,7 @@ def get_encounter(db: Session, campaign_id: UUID, encounter_id: UUID, *, lock: b
 
 
 def encounter_view(db: Session, encounter: Encounter) -> dict:
-    participants = db.execute(select(Participant, Character.hp_current, Character.hp_max)
+    participants = db.execute(select(Participant, Character.hp_current, Character.hp_max, Character.active)
                               .outerjoin(Character, Character.id == Participant.character_id)
                               .where(Participant.encounter_id == encounter.id)
                               .order_by(Participant.initiative.desc().nulls_last(), Participant.sequence)).all()
@@ -50,10 +50,11 @@ def encounter_view(db: Session, encounter: Encounter) -> dict:
         {"id": str(participant.id), "name": participant.label, "initiative": participant.initiative,
          "bonus": participant.initiative_bonus, "characterId": str(participant.character_id) if participant.character_id else None,
          "kind": "character" if participant.character_id else "monster",
+         "active": active if participant.character_id else True,
          "hpCurrent": current if participant.character_id else participant.hp_current,
          "hpMax": maximum if participant.character_id else participant.hp_max,
          "monster": participant.monster_snapshot}
-        for participant, current, maximum in participants
+        for participant, current, maximum, active in participants
     ]
     return {**encounter_summary(encounter), "revision": encounter.revision, "participants": values,
             "currentTurn": values[encounter.turn_index]["id"] if encounter.status == "active" else None}
@@ -77,8 +78,8 @@ def add_participants(db: Session, encounter: Encounter, kind, subject_id: UUID, 
     if kind == "character":
         if quantity != 1:
             raise invalid("Ein Charakter kann einmal pro Begegnung teilnehmen.")
-        character = db.scalar(select(Character).where(Character.id == subject_id,
-                                                     Character.campaign_id == encounter.campaign_id))
+        character = db.scalar(select(Character).where(Character.id == subject_id, Character.active.is_(True),
+                                                       Character.campaign_id == encounter.campaign_id).with_for_update(read=True))
         if character is None:
             raise not_found()
         if db.scalar(select(Participant.id).where(Participant.encounter_id == encounter.id,
@@ -119,7 +120,13 @@ def execute(db: Session, encounter: Encounter, action: str, payload: dict) -> No
             add_participants(db, encounter, payload["kind"], uuid_value(payload["subjectId"]),
                              integer(payload["quantity"], 1, 12, "Anzahl"))
         case "remove":
-            db.delete(get_participant(db, encounter, payload["participantId"]))
+            participant = get_participant(db, encounter, payload["participantId"])
+            if participant.monster_id:
+                # All boards keep the last encounter health if the draft participant is removed.
+                db.execute(update(MapToken).where(MapToken.campaign_id == encounter.campaign_id,
+                                                 MapToken.participant_id == participant.id)
+                           .values(participant_id=None, hp_current=participant.hp_current, hp_max=participant.hp_max))
+            db.delete(participant)
         case "initiative":
             participant = get_participant(db, encounter, payload["participantId"])
             participant.initiative = integer(payload["value"], -1000, 1000, "Initiative")
@@ -131,17 +138,27 @@ def execute(db: Session, encounter: Encounter, action: str, payload: dict) -> No
         case "rename":
             encounter.name = validated_label(payload["name"], "Der Begegnungsname", 120)
         case "start":
-            initiatives = db.scalars(select(Participant.initiative).where(Participant.encounter_id == encounter.id)).all()
-            if not initiatives or None in initiatives:
+            roster = db.execute(select(Participant.initiative, Character.active)
+                                .outerjoin(Character, Character.id == Participant.character_id)
+                                .where(Participant.encounter_id == encounter.id)).all()
+            if any(active is False for _, active in roster):
+                raise invalid("Entferne oder reaktiviere deaktivierte Figuren vor dem Start.")
+            if not roster or any(initiative is None for initiative, _ in roster):
                 raise invalid("Lege vor dem Start die Initiative für alle Beteiligten fest.")
             encounter.status, encounter.round_number, encounter.turn_index = "active", 1, 0
         case "advance":
-            count = db.scalar(select(func.count()).select_from(Participant).where(Participant.encounter_id == encounter.id))
-            if encounter.turn_index + 1 == count:
-                encounter.round_number += 1
-                encounter.turn_index = 0
+            active = db.scalars(select(func.coalesce(Character.active, True)).select_from(Participant)
+                                .outerjoin(Character, Character.id == Participant.character_id)
+                                .where(Participant.encounter_id == encounter.id)
+                                .order_by(Participant.initiative.desc().nulls_last(), Participant.sequence)).all()
+            for step in range(1, len(active) + 1):
+                rounds, index = divmod(encounter.turn_index + step, len(active))
+                if active[index]:
+                    encounter.round_number += rounds
+                    encounter.turn_index = index
+                    break
             else:
-                encounter.turn_index += 1
+                raise invalid("Alle Beteiligten dieser Begegnung sind deaktiviert.")
         case "finish":
             encounter.status = "finished"
         case "monster_hp":

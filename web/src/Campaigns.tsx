@@ -1,23 +1,27 @@
-import { ArrowUpRight, ChevronRight, Clipboard, KeyRound, Map, RefreshCw, ScrollText, Settings2, Shield, Users } from "lucide-react";
+import { ArrowUpRight, ChevronRight, Clipboard, KeyRound, Map, Plus, RefreshCw, ScrollText, Settings2, Shield, Users } from "lucide-react";
 import { useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import {
   api, errorMessage, type Campaign, type CampaignDetails, type Invitation, type Management, type SignedIn,
+  type RulesetVersion,
 } from "./api";
 import { Alert, BackLink, EmptyState, formatDate, Loading, roleNames, useResource } from "./ui";
 
-export function CampaignList({ session }: { session: SignedIn }) {
-  const { data, error } = useResource<Campaign[]>("/campaigns");
-  const [creating, setCreating] = useState(false);
+function CampaignSetup({ session }: { session: SignedIn }) {
+  const { data: rulesets, error } = useResource<RulesetVersion[]>("/rulesets");
   const [failure, setFailure] = useState("");
   const [busy, setBusy] = useState(false);
-  const retry = useRef<{ name: string; id: string } | undefined>(undefined);
+  const retry = useRef<{ name: string; rulesetCode: string; id: string } | undefined>(undefined);
   const navigate = useNavigate();
 
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const name = String(new FormData(event.currentTarget).get("name"));
-    if (retry.current?.name !== name) retry.current = { name, id: crypto.randomUUID() };
+    const form = new FormData(event.currentTarget);
+    const name = String(form.get("name"));
+    const rulesetCode = String(form.get("rulesetCode"));
+    if (retry.current?.name !== name || retry.current.rulesetCode !== rulesetCode) {
+      retry.current = { name, rulesetCode, id: crypto.randomUUID() };
+    }
     setBusy(true);
     setFailure("");
     try {
@@ -27,22 +31,35 @@ export function CampaignList({ session }: { session: SignedIn }) {
     finally { setBusy(false); }
   }
 
+  if (error) return <Alert>{error}</Alert>;
+  if (!rulesets) return <Loading />;
+  return <>
+    <form className="panel inline-form" onSubmit={(event) => void create(event)}>
+      <label>Kampagnenname<input name="name" maxLength={100} required /></label>
+      <label>Regelversion<select name="rulesetCode" defaultValue="srd-5.2.1" required>
+        {rulesets.map((ruleset) => <option value={ruleset.code} key={ruleset.code}>{ruleset.label}</option>)}
+      </select></label>
+      <button className="button primary" disabled={busy}>Kampagne anlegen</button>
+    </form>
+    {failure && <Alert>{failure}</Alert>}
+  </>;
+}
+
+export function CampaignList({ session }: { session: SignedIn }) {
+  const { data, error } = useResource<Campaign[]>("/campaigns");
+  const [creating, setCreating] = useState(false);
   return <main className="workspace">
     <header className="page-heading heading-columns"><h1>Deine Kampagnen</h1>
       {session.user.isAdmin && <button className="button primary" type="button" onClick={() => setCreating(!creating)}>Neue Kampagne</button>}
     </header>
-    {creating && <form className="panel inline-form" onSubmit={(event) => void create(event)}>
-      <label>Kampagnenname<input name="name" maxLength={100} required /></label>
-      <button className="button primary" disabled={busy}>Kampagne anlegen</button>
-    </form>}
-    {failure && <Alert>{failure}</Alert>}
+    {creating && <CampaignSetup session={session} />}
     {error ? <Alert>{error}</Alert> : !data ? <Loading /> : data.length === 0 ?
       <EmptyState>Du gehörst noch keiner Kampagne an. Nutze einen Einladungslink deiner Spielleitung.</EmptyState> :
       <div className="campaign-grid">
         {data.map((campaign) => <Link className="campaign-card" key={campaign.id} to={`/campaigns/${campaign.id}`}>
           <div className="card-top"><span className="tile-symbol"><ScrollText size={23} strokeWidth={1.5} /></span>
             <ArrowUpRight size={20} /></div>
-          <h2>{campaign.name}</h2><p>{roleNames[campaign.role]}</p>
+          <h2>{campaign.name}</h2><p>{roleNames[campaign.role]} · {campaign.rulesetLabel}</p>
         </Link>)}
       </div>}
   </main>;
@@ -55,7 +72,7 @@ export function CampaignHome({ id }: { id: string }) {
     <BackLink to="/">Deine Kampagnen</BackLink>
     {error ? <Alert>{error}</Alert> : !data ? <Loading /> : <>
       <header className="page-heading heading-columns">
-        <div><p className="eyebrow">{roleNames[data.campaign.role]}</p><h1>{data.campaign.name}</h1></div>
+        <div><p className="eyebrow">{roleNames[data.campaign.role]} · {data.campaign.rulesetLabel}</p><h1>{data.campaign.name}</h1></div>
         <div className="form-actions">
           <Link className="button secondary" to={`${path}/journal`}><ScrollText size={18} /> Journal</Link>
           <Link className="button secondary" to={`${path}/maps`}><Map size={18} /> Battle Maps</Link>
@@ -66,9 +83,14 @@ export function CampaignHome({ id }: { id: string }) {
         </div>
       </header>
       <section aria-labelledby="characters-heading">
-        <h2 className="section-title" id="characters-heading"><Users size={20} /> Charaktere</h2>
+        <header className="heading-columns">
+          <h2 className="section-title" id="characters-heading"><Users size={20} /> Charaktere</h2>
+          {data.campaign.role === "DM" && <Link className="button secondary" to={`${path}/dm?tab=group&new=character`}>
+            <Plus size={17} /> Charakter anlegen
+          </Link>}
+        </header>
         {data.characters.length === 0 ? <EmptyState>{data.campaign.role === "DM"
-          ? "Diese Kampagne enthält noch keine importierten Charaktere."
+          ? "Diese Kampagne enthält noch keine Charaktere."
           : "Die Spielleitung hat dir noch keinen Charakter freigegeben."}</EmptyState> :
           <ul className="character-list">
             {data.characters.map((character) => <li key={character.id}>

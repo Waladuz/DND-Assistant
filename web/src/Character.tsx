@@ -1,30 +1,21 @@
 import {
-  Activity, Backpack, ChevronDown, Footprints, Heart, History, Map, Shield, Sparkles, Swords,
+  Activity, Backpack, BookOpen, ChevronDown, Footprints, Heart, History, Map, Shield, SlidersHorizontal, Sparkles, Swords,
+  TrendingUp,
 } from "lucide-react";
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { api, ApiError, errorMessage, type CharacterSheet as Sheet, type Health, type SignedIn } from "./api";
 import { Alert, BackLink, EmptyState, formatDate, Loading, useResource } from "./ui";
-import { Actions, conditionNames, InventoryRequestForm, itemRequestStatuses, SlotControls, type RunAction } from "./Play";
+import { LevelUpPanel } from "./LevelUp";
+import { Actions, CharacterCatalog, conditionNames, itemRequestStatuses, SlotControls, type RunAction } from "./Play";
+import { abilityNames, CharacterStatsEditor } from "./CharacterStats";
+import { skillNames } from "./CharacterOrigin";
+import { CharacterLifecycle } from "./CharacterLifecycle";
+import { CharacterFeatures } from "./CharacterFeatures";
 
-const abilityNames = {
-  strength: ["Stärke", "STÄ"], dexterity: ["Geschicklichkeit", "GES"], constitution: ["Konstitution", "KON"],
-  intelligence: ["Intelligenz", "INT"], wisdom: ["Weisheit", "WEI"], charisma: ["Charisma", "CHA"],
-};
-const skillNames = {
-  acrobatics: "Akrobatik", animal_handling: "Mit Tieren umgehen", arcana: "Arkane Kunde", athletics: "Athletik",
-  deception: "Täuschen", history: "Geschichte", insight: "Motiv erkennen", intimidation: "Einschüchtern",
-  investigation: "Nachforschungen", medicine: "Heilkunde", nature: "Naturkunde", perception: "Wahrnehmung",
-  performance: "Auftreten", persuasion: "Überzeugen", religion: "Religion", sleight_of_hand: "Fingerfertigkeit",
-  stealth: "Heimlichkeit", survival: "Überleben",
-};
 const categoryNames: Record<string, string> = {
   armor: "Rüstung", weapon: "Waffe", replenishable: "Verbrauchsgut", tool: "Werkzeug", other: "Sonstiges",
 };
-const sections = [
-  { label: "Übersicht", icon: Activity }, { label: "Inventar", icon: Backpack },
-  { label: "Zauber", icon: Sparkles }, { label: "Aktionen", icon: Swords }, { label: "Verlauf", icon: History },
-];
 
 function signed(value: number | undefined): string {
   return value === undefined ? "–" : `${value >= 0 ? "+" : ""}${value}`;
@@ -120,7 +111,10 @@ function Overview({ sheet }: { sheet: Sheet }) {
       </div>)}
     </div>
     <section className="panel attributes">
-      <h2 className="section-title">Attribute</h2>
+      <header className="heading-columns">
+        <h2 className="section-title">Attribute</h2>
+        {sheet.proficiencyBonus !== null && <strong>Übungsbonus {signed(sheet.proficiencyBonus)}</strong>}
+      </header>
       <div className="ability-grid">
         {Object.entries(abilityNames).map(([code, [label, short]]) => <div className="ability" key={code}>
           <span title={label}>{short}<span className="sr-only"> {label}</span></span>
@@ -137,7 +131,6 @@ function Overview({ sheet }: { sheet: Sheet }) {
       <section className="panel">
         <h2 className="section-title">Rettungswürfe</h2>
         <StatRows entries={Object.entries(abilityNames).map(([key, [label]]) => [label, signed(sheet.savingThrows[key])])} />
-        <p className="source-note">Fertigkeiten, Rettungswürfe und Basis-RK stammen aus dem Legacy-Bestand.</p>
       </section>
     </div>
   </>;
@@ -177,7 +170,7 @@ function Inventory({ sheet, run, busy, path }: { sheet: Sheet; run: RunAction; b
       </section>;
     })}
   </div>
-    {sheet.canEditHp && <InventoryRequestForm path={path} run={run} busy={busy} />}
+    {sheet.canEditHp && <CharacterCatalog kind="items" path={path} run={run} busy={busy} />}
     {!!sheet.play.requests.length && <section className="panel"><h2 className="section-title">Gegenstandsanfragen</h2>
       <ul className="item-list">{sheet.play.requests.map((request) => <li key={request.id}>
         <strong>{request.quantity} × {request.itemName}</strong><span>{itemRequestStatuses[request.status]}</span>
@@ -186,8 +179,8 @@ function Inventory({ sheet, run, busy, path }: { sheet: Sheet; run: RunAction; b
   </>;
 }
 
-function Spells({ sheet, run, busy }: { sheet: Sheet; run: RunAction; busy: boolean }) {
-  return <section className="panel">
+function Spells({ sheet, path, run, busy }: { sheet: Sheet; path: string; run: RunAction; busy: boolean }) {
+  return <div className="form-stack"><section className="panel">
     <h2 className="section-title">Zauberliste</h2>
     <SlotControls sheet={sheet} run={run} busy={busy} />
     {sheet.spells.length === 0 ? <EmptyState>Für diesen Charakter sind keine Zauber hinterlegt.</EmptyState> :
@@ -204,7 +197,10 @@ function Spells({ sheet, run, busy }: { sheet: Sheet; run: RunAction; busy: bool
           </div>
         </details>)}
       </div>}
-  </section>;
+  </section>
+    {sheet.canEditHp && <CharacterCatalog kind="spells" path={path} run={run} busy={busy}
+      canAssign={sheet.campaign.role === "DM"} />}
+  </div>;
 }
 
 function CharacterHistory({ sheet }: { sheet: Sheet }) {
@@ -225,7 +221,7 @@ export function CharacterPage({ campaignId, id, session }: { campaignId: string;
   const campaignPath = `/campaigns/${campaignId}`;
   const path = `${campaignPath}/characters/${id}`;
   const { data: sheet, setData, reload, error } = useResource<Sheet>(path);
-  const [tab, setTab] = useState(0);
+  const [tab, setTab] = useState("Übersicht");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [actionError, setActionError] = useState("");
@@ -236,9 +232,9 @@ export function CharacterPage({ campaignId, id, session }: { campaignId: string;
     reload();
   }
 
-  async function run(action: string, payload: object) {
+  async function run(action: string, payload: object, expectedRevision = sheet?.hp.revision ?? 0) {
     if (!sheet || busy) return false;
-    const key = JSON.stringify([action, payload, sheet.hp.revision]);
+    const key = JSON.stringify([action, payload, expectedRevision]);
     if (draftOperation.current?.key !== key) draftOperation.current = { key, id: crypto.randomUUID() };
     setBusy(true);
     setStatus("");
@@ -246,7 +242,7 @@ export function CharacterPage({ campaignId, id, session }: { campaignId: string;
     try {
       const result = await api<{ revision: number; summary: string }>(`${path}/actions`, {
         method: "POST", csrf: session.csrfToken,
-        body: { action, payload, expectedRevision: sheet.hp.revision, operationId: draftOperation.current.id },
+        body: { action, payload, expectedRevision, operationId: draftOperation.current.id },
       });
       draftOperation.current = null;
       setStatus(result.summary);
@@ -264,13 +260,30 @@ export function CharacterPage({ campaignId, id, session }: { campaignId: string;
     }
   }
 
-  const panels: ReactNode[] = sheet ? [
-    <Overview sheet={sheet} />, <Inventory sheet={sheet} path={path} run={run} busy={busy} />,
-    <Spells sheet={sheet} run={run} busy={busy} />,
-    sheet.canEditHp ? <Actions sheet={sheet} run={run} busy={busy} /> :
-      <EmptyState>Charakteraktionen stehen der Spielleitung und freigegebenen Mitspielenden zur Verfügung.</EmptyState>,
-    <CharacterHistory sheet={sheet} />,
+  const tabs = sheet ? [
+    { label: "Übersicht", icon: Activity, panel: <Overview sheet={sheet} /> },
+    { label: "Inventar", icon: Backpack, panel: <Inventory sheet={sheet} path={path} run={run} busy={busy} /> },
+    { label: "Zauber", icon: Sparkles, panel: <Spells sheet={sheet} path={path} run={run} busy={busy} /> },
+    { label: "Aktionen", icon: Swords, panel: sheet.canEditHp ? <Actions sheet={sheet} run={run} busy={busy} /> :
+      <EmptyState>Charakteraktionen stehen der Spielleitung und freigegebenen Mitspielenden zur Verfügung.</EmptyState> },
+    { label: "Verlauf", icon: History, panel: <CharacterHistory sheet={sheet} /> },
   ] : [];
+  if (sheet?.campaign.ruleset === "srd-5.2.1") tabs.splice(1, 0, {
+    label: "Fähigkeiten", icon: BookOpen, panel: <CharacterFeatures sheet={sheet} />,
+  });
+  if (sheet?.advancement) tabs.push({
+    label: "Stufenaufstieg", icon: TrendingUp,
+    panel: <LevelUpPanel key={sheet.hp.revision} sheet={sheet} path={path} csrf={session.csrfToken}
+      run={run} refresh={reload} busy={busy} />,
+  });
+  if (sheet?.campaign.role === "DM") tabs.push({
+    label: "Werte bearbeiten", icon: SlidersHorizontal,
+    panel: <div className="form-stack">
+      <CharacterStatsEditor sheet={sheet} run={run} busy={busy} onClose={() => setTab("Übersicht")} />
+      <CharacterLifecycle sheet={sheet} run={run} path={path} csrf={session.csrfToken} refresh={reload} busy={busy} />
+    </div>,
+  });
+  const activeTab = tabs.find((entry) => entry.label === tab) ?? tabs[0];
   return <main className="workspace">
     <div className="heading-columns sheet-navigation">
       <BackLink to={campaignPath}>{sheet?.campaign.name ?? "Zur Kampagne"}</BackLink>
@@ -284,19 +297,22 @@ export function CharacterPage({ campaignId, id, session }: { campaignId: string;
           <div>
             <p className="eyebrow">{sheet.kind === "npc" ? "NSC-Bogen" : "Charakterbogen"}</p>
             <h1>{sheet.name}</h1>
-            <p>{[sheet.species, sheet.className, sheet.level && `Stufe ${sheet.level}`].filter(Boolean).join(" · ")}</p>
+            <p>{[sheet.species, sheet.className, sheet.subclass?.name, sheet.level && `Stufe ${sheet.level}`]
+              .filter(Boolean).join(" · ")}</p>
+            {!sheet.active && <p className="source-note">Deaktiviert</p>}
             {sheet.background && <p className="source-note">{sheet.background}</p>}
           </div>
         </div>
         <HealthPanel sheet={sheet} csrf={session.csrfToken} path={path} onUpdate={showHealth} />
       </header>
-      <nav className="sheet-tabs" aria-label="Abschnitte des Charakterbogens">
-        {sections.map(({ label, icon: Icon }, index) => <button key={label} type="button" aria-pressed={tab === index}
-          onClick={() => setTab(index)}><Icon size={18} />{label}</button>)}
+      <nav className={tabs.length > 5 ? "sheet-tabs sheet-tabs-expanded" : "sheet-tabs"}
+        aria-label="Abschnitte des Charakterbogens">
+        {tabs.map(({ label, icon: Icon }) => <button key={label} type="button" aria-pressed={activeTab?.label === label}
+          onClick={() => setTab(label)}><Icon size={18} />{label}</button>)}
       </nav>
       {actionError && <Alert>{actionError}</Alert>}
       {status && <p className="notice" role="status">{status}</p>}
-      <div className="sheet-body">{panels[tab]}</div>
+      <div className="sheet-body">{activeTab?.panel}</div>
     </>}
   </main>;
 }
