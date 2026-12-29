@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from .encounters import snapshot_monster
 from .legacy_snapshot import pg_text
 from .models import Encounter, ImportRun, LegacyRow, Monster, MonsterAction, Participant
-from .rules import ability_modifier
+from .rules import ABILITIES, ability_modifier
 
 HP_DICE = re.compile(r"(\d{1,3})[dD](\d{1,3})\s*(?:([+-])\s*(\d{1,4}))?")
 
@@ -73,6 +73,8 @@ def activate_monsters(db: Session, campaign_id: UUID, rows: list[LegacyRow], rep
         monster = db.scalar(insert(Monster).values(
             id=uuid4(), campaign_id=campaign_id, legacy_ordinal=row.ordinal, name=name,
             hp_max=hp, hp_formula=formula, armor_class=ac, dexterity=dex or None, speed=speed, experience=xp,
+            ability_scores={ability: score for ability in ABILITIES if ability != "dexterity"
+                            and numeric(score := data.get(f"att_{ability}"), 1, 40)},
             notes="\n\n".join(notes) or None,
         ).returning(Monster))
         monsters[key] = new_monsters[key] = monster

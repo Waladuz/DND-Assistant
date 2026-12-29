@@ -1,8 +1,10 @@
 import re
 
 from . import rules
-from .models import Character, ItemDefinition, SpellDefinition
+from .models import Character, ItemDefinition, Monster, SpellDefinition
 from .progression import proficiency_bonus
+from .rulebooks import SRD_2024
+from .spell_rules import default_rule, scale_damage, spell_rule
 
 DAMAGE_TYPES = {
     "acid", "bludgeoning", "cold", "fire", "force", "lightning", "necrotic", "piercing", "poison",
@@ -15,13 +17,9 @@ CASTING_ABILITIES = {
 }
 
 
-def damage_expression(value) -> str:
-    if not isinstance(value, str) or len(value) > 16:
-        raise ValueError("Invalid damage expression")
-    expression = value.strip().lower()
-    if re.fullmatch(r"[0-9]{1,4}", expression) is None:
-        rules.dice_terms(expression)
-    return expression
+def monster_base_saves(monster: Monster) -> dict[str, int]:
+    scores = {**monster.ability_scores, "dexterity": monster.dexterity}
+    return {ability: rules.ability_modifier(score) for ability, score in scores.items() if score is not None}
 
 
 def manual_option(identifier: str, name: str, kind: str, revision: int, *,
@@ -47,7 +45,7 @@ def weapon_options(character: Character, item: ItemDefinition, modifiers: dict[s
     bonus = primary + proficiency if primary is not None and proficiency is not None else None
     raw_damage = data.get("damage")
     try:
-        damage = damage_expression(str(raw_damage) if type(raw_damage) is int else raw_damage)
+        damage = rules.damage_expression(str(raw_damage) if type(raw_damage) is int else raw_damage)
     except ValueError:
         damage = None
     if damage is not None and primary is not None:
@@ -84,7 +82,7 @@ def spell_range(value: str | None) -> int | None:
     return grid_reach(int(feet[1])) if feet else None
 
 
-def spell_option(character: Character, spell: SpellDefinition, modifiers: dict[str, int]) -> dict:
+def spell_option(character: Character, spell: SpellDefinition, modifiers: dict[str, int], ruleset: str) -> dict:
     data = spell.combat_data or {}
     has_attack = data.get("attack") in ("Melee", "Ranged", "melee", "ranged")
     class_name = rules.class_key(character.class_name).partition(" (")[0]
@@ -92,13 +90,27 @@ def spell_option(character: Character, spell: SpellDefinition, modifiers: dict[s
     proficiency = proficiency_bonus(character.level)
     bonus = proficiency + ability if proficiency is not None and ability is not None else None
     reach = spell_range(spell.range_text)
-    option = manual_option(f"spell:{spell.id}", spell.name, "spell", character.revision, reach=reach, can_roll=has_attack)
-    if spell.name.strip().casefold() == "fire bolt" and spell.level == 0:
-        option.update(canEnterRoll=True, rangeCells=reach or 24)
-        if bonus is not None and character.level is not None:
-            count = 1 + sum(character.level >= threshold for threshold in (5, 11, 17))
-            option.update(mode="roll", attackBonus=bonus, damage=f"{count}d10")
-    elif isinstance(effect := data.get("effect"), str) and effect.strip() and not has_attack:
+    configured = data.get("mapRule")
+    preset = default_rule(spell.name, spell.level, ruleset)
+    rule = spell_rule(configured, preset)
+    option = manual_option(f"spell:{spell.id}", spell.name, "spell", spell.revision + character.revision,
+                           reach=reach, can_roll=has_attack, bonus=bonus)
+    if rule:
+        if configured is not None or ruleset == SRD_2024 or reach is None:
+            option["rangeCells"] = rule.range_cells
+        option["canEnterRoll"] = rule.save_ability is None
+        if rule.table_note:
+            option["tableNote"] = rule.table_note
+        if bonus is None or character.level is None:
+            option["setupHint"] = "Für die automatische Auswertung fehlen die Zauberwerte im Charakterbogen."
+            return option
+        steps = sum(character.level >= threshold for threshold in (5, 11, 17)) if rule.scale_cantrip else 0
+        option.update(mode="roll", damage=scale_damage(rule.damage, steps), extraDicePerSlot=rule.extra_dice_per_slot)
+        if rule.save_ability:
+            option.update(mode="save", attackBonus=None, savingThrow={
+                "ability": rule.save_ability, "dc": 8 + bonus, "halfOnSuccess": rule.half_on_success,
+            })
+    elif configured is None and isinstance(effect := data.get("effect"), str) and effect.strip() and not has_attack:
         if DAMAGE_TYPES.isdisjoint(re.findall("[a-z]+", effect.lower())):
             option.update(mode="effect")
     return option

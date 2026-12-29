@@ -381,9 +381,10 @@ def show_library_record(campaign_id: UUID, kind: str, record_id: UUID):
         campaigns.require_membership(db, campaign_id, actor.id, dm=True)
         model = catalog.CATALOG_MODELS.get(kind)
         if model is not None:
-            return jsonify(catalog.catalog_view(catalog.catalog_record(db, campaign_id, model, record_id), campaign_id))
-        item = dm.get_library_record(db, campaign_id, kind, record_id)
-        return jsonify(dm.monster_view(db, item))
+            item = catalog.catalog_record(db, campaign_id, model, record_id)
+        else:
+            item = dm.get_library_record(db, campaign_id, kind, record_id)
+        return jsonify(dm.library_view(db, kind, item, campaign_id))
 
 
 LIBRARY_FIELDS = {
@@ -391,6 +392,7 @@ LIBRARY_FIELDS = {
     "spells": ("name", "level", "school", "castingTime", "range", "duration", "description"),
     "monsters": ("name", "hpMax", "armorClass", "dexterity", "speed", "experience", "notes", "actions"),
 }
+LIBRARY_OPTIONAL_FIELDS = {"spells": ("combatRule",), "monsters": ("saveOverrides",)}
 
 
 @api.post("/campaigns/<uuid:campaign_id>/dm/library/<kind>")
@@ -402,7 +404,7 @@ def save_library_record(campaign_id: UUID, kind: str, record_id: UUID | None = N
         if fields is None:
             raise not_found()
         creating = record_id is None
-        data = json_fields(*fields, "id" if creating else "expectedRevision")
+        data = json_fields(*fields, "id" if creating else "expectedRevision", optional=LIBRARY_OPTIONAL_FIELDS.get(kind, ()))
         revision = None if creating else play.integer(data["expectedRevision"], 0, 2_147_483_647, "Revision")
         result = dm.save_library(db, campaign_id, actor, kind, play.uuid_value(data["id"]) if creating else record_id,
                                  data, revision)

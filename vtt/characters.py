@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from .advancement import form_view, learned_features
 from .campaigns import campaign_view, require_membership
-from .character_options import options_view, training_for
+from .character_options import options_view, saving_throw_bonuses
 from .character_state import play_view
 from .errors import VttError, invalid, not_found
 from .features_2024 import progression_values
@@ -15,7 +15,7 @@ from .models import (
 )
 from .progression import proficiency_bonus
 from .rulebooks import RULEBOOKS
-from .rules import ABILITIES, SKILL_ABILITIES, ability_modifier, class_key, hp_in_range
+from .rules import SKILL_ABILITIES, ability_modifier, class_key, hp_in_range
 
 
 def health_view(character: Character) -> dict:
@@ -121,15 +121,12 @@ def character_sheet(db: Session, campaign_id: UUID, character_id: UUID, actor: U
         elif stat.kind == "save":
             save_overrides[stat.code] = stat.value
     proficiency = proficiency_bonus(character.level)
-    training = training_for(campaign.ruleset_code, character.class_name)
     calculated_skills = {
         skill: abilities[ability]["modifier"] + ((proficiency or 0) if skill in character.class_skills else 0)
         for skill, ability in SKILL_ABILITIES.items() if ability in abilities
     }
-    calculated_saves = {
-        ability: abilities[ability]["modifier"] + ((proficiency or 0) if training and ability in training.saves else 0)
-        for ability in ABILITIES if ability in abilities
-    }
+    calculated_saves = saving_throw_bonuses(campaign.ruleset_code, character.class_name,
+                                           {key: value["modifier"] for key, value in abilities.items()}, proficiency)
     editing = {
         **options_view(campaign.ruleset_code), "classCode": class_key(character.class_name), "subclassCode": character.subclass_code,
         "classSkills": character.class_skills, "calculatedSkills": calculated_skills, "calculatedSaves": calculated_saves,

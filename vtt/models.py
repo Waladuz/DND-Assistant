@@ -419,6 +419,7 @@ class Monster(Base):
         UniqueConstraint("campaign_id", "legacy_ordinal", name="uq_monsters_import"),
         CheckConstraint("hp_max BETWEEN 1 AND 9999 AND armor_class BETWEEN 0 AND 100", name="combat_stats"),
         CheckConstraint("(dexterity IS NULL OR dexterity BETWEEN 1 AND 40) AND speed BETWEEN 0 AND 9999 AND experience >= 0", name="stats"),
+        CheckConstraint("jsonb_typeof(ability_scores) = 'object' AND jsonb_typeof(save_overrides) = 'object'", name="save_data"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -427,6 +428,8 @@ class Monster(Base):
     hp_max: Mapped[int]
     armor_class: Mapped[int]
     dexterity: Mapped[int | None]
+    ability_scores: Mapped[dict] = mapped_column(JSONB, server_default="{}")
+    save_overrides: Mapped[dict] = mapped_column(JSONB, server_default="{}")
     speed: Mapped[int]
     experience: Mapped[int]
     notes: Mapped[str | None] = mapped_column(Text)
@@ -640,6 +643,12 @@ class AttackProfile(Base):
         ),
         CheckConstraint("attack_bonus BETWEEN -99 AND 99 AND range_cells BETWEEN 1 AND 1024 AND revision >= 0",
                         name="values"),
+        CheckConstraint(
+            "(save_ability IS NULL AND save_dc IS NULL AND NOT half_on_success) OR "
+            "(save_ability IS NOT NULL AND save_dc IS NOT NULL AND save_dc BETWEEN 1 AND 99 AND "
+            "save_ability IN ('strength', 'dexterity', 'constitution', 'intelligence', 'wisdom', 'charisma'))",
+            name="saving_throw",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -651,6 +660,9 @@ class AttackProfile(Base):
     name: Mapped[str] = mapped_column(String(120))
     kind: Mapped[str] = mapped_column(String(8))
     attack_bonus: Mapped[int]
+    save_ability: Mapped[str | None] = mapped_column(String(16))
+    save_dc: Mapped[int | None]
+    half_on_success: Mapped[bool] = mapped_column(server_default="false")
     damage_expression: Mapped[str] = mapped_column(String(16))
     range_cells: Mapped[int]
     revision: Mapped[int] = mapped_column(server_default="0")

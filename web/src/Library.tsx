@@ -1,7 +1,12 @@
 import { Plus } from "lucide-react";
 import { useRef, useState, type FormEvent } from "react";
 import { api, ApiError, errorMessage, type LibraryEntry, type LibraryKind, type MonsterAction, type SignedIn } from "./api";
+import { abilityNames } from "./CharacterStats";
 import { Alert, EmptyState, Loading, useResource } from "./ui";
+
+type SpellCombatRule = { resolution: "manual" } | {
+  damage: string; rangeCells: number; scaleCantrip: boolean; extraDicePerSlot: number;
+} & ({ resolution: "attack" } | { resolution: "save"; saveAbility: string; halfOnSuccess: boolean });
 
 type LibraryRecord = LibraryEntry & {
   revision: number;
@@ -12,6 +17,8 @@ type LibraryRecord = LibraryEntry & {
   range?: string | null;
   duration?: string | null;
   description?: string | null;
+  combatRule?: SpellCombatRule | null;
+  combatPreset?: Exclude<SpellCombatRule, { resolution: "manual" }> | null;
   hpMax?: number;
   armorClass?: number;
   dexterity?: number | null;
@@ -20,11 +27,58 @@ type LibraryRecord = LibraryEntry & {
   notes?: string | null;
   hpFormula?: string | null;
   actions?: MonsterAction[];
+  baseSavingThrows?: Record<string, number>;
+  saveOverrides?: Record<string, number>;
 };
 
 const libraryNames: Record<LibraryKind, string> = { monsters: "Monster", items: "Gegenstände", spells: "Zauber" };
 const singular: Record<LibraryKind, string> = { monsters: "Monster", items: "Gegenstand", spells: "Zauber" };
 const categories = { weapon: "Waffe", armor: "Rüstung", tool: "Werkzeug", replenishable: "Verbrauchsgut", other: "Sonstiges" };
+
+function ruleSummary(rule: SpellCombatRule) {
+  if (rule.resolution === "manual") return "Manuelle Auswertung";
+  const ability = rule.resolution === "save" ? abilityNames[rule.saveAbility as keyof typeof abilityNames]?.[0] : null;
+  const roll = rule.resolution === "save" ? `${ability}-Rettungswurf` : "Trefferwurf";
+  const half = rule.resolution === "save" && rule.halfOnSuccess ? " · Halber Schaden bei Erfolg" : "";
+  return `${roll} · ${rule.damage} · ${rule.rangeCells} ${rule.rangeCells === 1 ? "Feld" : "Felder"}${half}`;
+}
+
+function SpellRuleFields({ data, level }: { data?: LibraryRecord; level: number }) {
+  const rule = data?.combatRule;
+  const [resolution, setResolution] = useState(rule?.resolution ?? "default");
+  const damage = rule?.resolution !== "manual" ? rule : null;
+  const save = rule?.resolution === "save" ? rule : null;
+  return <fieldset className="dm-editor monster-action">
+    <legend>Kampfregel</legend>
+    <label>Auswertung auf der Karte<select name="resolution" value={resolution}
+      onChange={(event) => setResolution(event.target.value as typeof resolution)}>
+      <option value="default">Regelpaket verwenden</option>
+      <option value="manual">Manuelle Auswertung</option>
+      <option value="attack">Trefferwurf</option>
+      <option value="save">Rettungswurf</option>
+    </select></label>
+    {resolution === "default" && <p className="source-note">{data?.combatPreset
+      ? ruleSummary(data.combatPreset)
+      : data ? "Für den gespeicherten Zauber gibt es keine Paketregel." : "Die Paketregel richtet sich nach Zaubername und Grad."}</p>}
+    {(resolution === "attack" || resolution === "save") && <>
+      <div className="dm-form-grid">
+        <label>Schaden<input name="ruleDamage" defaultValue={damage?.damage ?? ""} placeholder="1d8+3" maxLength={16} required /></label>
+        <label>Reichweite in Feldern<input name="ruleReach" type="number" defaultValue={damage?.rangeCells ?? 1}
+          min={1} max={1024} required /></label>
+        {resolution === "save" && <label>Rettungswurfattribut<select name="saveAbility" defaultValue={save?.saveAbility ?? "dexterity"}>
+          {Object.entries(abilityNames).map(([ability, [label]]) => <option value={ability} key={ability}>{label}</option>)}
+        </select></label>}
+        {level > 0 && <label>Zusätzliche Schadenswürfel je höherem Platzgrad
+          <input type="number" name="extraDicePerSlot" min={0} max={20} defaultValue={damage?.extraDicePerSlot ?? 0} required />
+        </label>}
+      </div>
+      {resolution === "save" && <label className="checkbox"><input type="checkbox" name="halfOnSuccess"
+        defaultChecked={save?.halfOnSuccess} /> Halber Schaden bei Erfolg</label>}
+      {level === 0 && <label className="checkbox"><input type="checkbox" name="scaleCantrip" defaultChecked={damage?.scaleCantrip} />
+        Je einen Schadenswürfel auf Charakterstufe 5, 11 und 17 hinzufügen</label>}
+    </>}
+  </fieldset>;
+}
 
 function LibraryEditor({ data, kind, path, session, saved, reload }: {
   data?: LibraryRecord; kind: LibraryKind; path: string; session: SignedIn;
@@ -36,6 +90,9 @@ function LibraryEditor({ data, kind, path, session, saved, reload }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [conflict, setConflict] = useState(false);
+  const [level, setLevel] = useState(data?.level ?? 0);
+  const [saveOverrides, setSaveOverrides] = useState<Record<string, string>>(() =>
+    Object.fromEntries(Object.entries(data?.saveOverrides ?? {}).map(([ability, bonus]) => [ability, String(bonus)])));
   const draft = useRef<{ key: string; id: string } | undefined>(undefined);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -45,9 +102,23 @@ function LibraryEditor({ data, kind, path, session, saved, reload }: {
     if (kind === "monsters") {
       payload = { ...form, hpMax: Number(form.hpMax), armorClass: Number(form.armorClass),
         dexterity: form.dexterity === "" ? null : Number(form.dexterity), speed: Number(form.speed), experience: Number(form.experience),
-        actions: actions.map(({ name, description }) => ({ name, description })) };
+        actions: actions.map(({ name, description }) => ({ name, description })),
+        saveOverrides: Object.fromEntries(Object.entries(saveOverrides)
+          .filter(([, value]) => value !== "").map(([ability, value]) => [ability, Number(value)])) };
+    } else if (kind === "spells") {
+      const { resolution, ruleDamage, ruleReach, saveAbility, halfOnSuccess, scaleCantrip, extraDicePerSlot, ...fields } = form;
+      let combatRule: SpellCombatRule | null = null;
+      if (resolution === "manual") combatRule = { resolution };
+      if (resolution === "attack" || resolution === "save") {
+        const damage = { damage: String(ruleDamage), rangeCells: Number(ruleReach),
+          scaleCantrip: scaleCantrip === "on", extraDicePerSlot: Number(extraDicePerSlot ?? 0) };
+        combatRule = resolution === "save"
+          ? { ...damage, resolution, saveAbility: String(saveAbility), halfOnSuccess: halfOnSuccess === "on" }
+          : { ...damage, resolution };
+      }
+      payload = { ...fields, level, combatRule };
     } else {
-      payload = kind === "spells" ? { ...form, level: Number(form.level) } : form;
+      payload = form;
     }
     const key = JSON.stringify(payload);
     if (draft.current?.key !== key) draft.current = { key, id: crypto.randomUUID() };
@@ -75,13 +146,15 @@ function LibraryEditor({ data, kind, path, session, saved, reload }: {
       </select></label>}
       {kind === "spells" && <>
         <div className="dm-form-grid">
-          <label>Grad<input type="number" name="level" defaultValue={data?.level ?? 0} min={0} max={9} required /></label>
+          <label>Grad<input type="number" name="level" value={level} min={0} max={9} required
+            onChange={(event) => setLevel(Number(event.target.value))} /></label>
           <label>Schule<input name="school" defaultValue={data?.school ?? ""} maxLength={100} /></label>
           <label>Wirkzeit<input name="castingTime" defaultValue={data?.castingTime ?? ""} maxLength={120} /></label>
           <label>Reichweite<input name="range" defaultValue={data?.range ?? ""} maxLength={120} /></label>
           <label>Dauer<input name="duration" defaultValue={data?.duration ?? ""} maxLength={120} /></label>
         </div>
         <label>Beschreibung<textarea name="description" rows={6} defaultValue={data?.description ?? ""} maxLength={20000} /></label>
+        <SpellRuleFields data={data} level={level} />
       </>}
       {kind === "monsters" && <>
         <div className="dm-form-grid">
@@ -92,6 +165,17 @@ function LibraryEditor({ data, kind, path, session, saved, reload }: {
           <label>Bewegungsrate<input type="number" name="speed" min={0} max={9999} defaultValue={data?.speed ?? 30} required /></label>
           <label>Erfahrung<input type="number" name="experience" min={0} max={2147483647} defaultValue={data?.experience ?? 0} required /></label>
         </div>
+        <fieldset className="dm-editor monster-action">
+          <legend>Rettungswurfboni</legend>
+          <p className="source-note">Trage den gesamten Bonus ein. Leere Felder verwenden den Modifikator des hinterlegten Attributs.</p>
+          <div className="dm-form-grid">
+            {Object.entries(abilityNames).map(([ability, [label]]) => <label key={ability}>{label}-Rettungswurf
+              <input type="number" min={-99} max={99} value={saveOverrides[ability] ?? ""}
+                placeholder={String(data?.baseSavingThrows?.[ability] ?? "Unbekannt")}
+                onChange={(event) => setSaveOverrides({ ...saveOverrides, [ability]: event.target.value })} />
+            </label>)}
+          </div>
+        </fieldset>
         {data?.hpFormula && <p className="source-note">Trefferwürfel aus Legacy: {data.hpFormula}</p>}
         <label>Notizen<textarea name="notes" rows={4} defaultValue={data?.notes ?? ""} maxLength={20000} /></label>
         <div>
@@ -134,6 +218,8 @@ function SelectedRecord({ path, id, kind, session, saved }: {
         <div><dt>Wirkzeit</dt><dd>{data.castingTime ?? "–"}</dd></div>
         <div><dt>Reichweite</dt><dd>{data.range ?? "–"}</dd></div>
         <div><dt>Dauer</dt><dd>{data.duration ?? "–"}</dd></div>
+        <div><dt>Kampfregel</dt><dd>{data.combatRule || data.combatPreset
+          ? ruleSummary((data.combatRule ?? data.combatPreset)!) : "Manuelle Auswertung"}</dd></div>
       </dl>
       {data.description && <p className="spell-content">{data.description}</p>}
     </>}

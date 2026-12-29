@@ -24,16 +24,20 @@ def slot_limits(db: Session, character: Character) -> list[int]:
     return override.limits if override else character_rulebook(db, character).spell_slots(character.class_name, character.level)
 
 
+def slots_view(db: Session, character: Character) -> list[dict]:
+    return [
+        {"level": level, "maximum": maximum, "remaining": max(0, maximum - spent)}
+        for level, (maximum, spent) in enumerate(zip(slot_limits(db, character), character.spent_slots, strict=True), 1)
+    ]
+
+
 def resources_view(db: Session, character: Character) -> dict:
     die = HIT_DICE.get(class_key(character.class_name))
     return {
         "tempHp": character.temp_hp,
         "shortRestMinimumHp": character_rulebook(db, character).short_rest_minimum_hp,
         "conditions": character.conditions,
-        "slots": [
-            {"level": level, "maximum": maximum, "remaining": max(0, maximum - spent)}
-            for level, (maximum, spent) in enumerate(zip(slot_limits(db, character), character.spent_slots, strict=True), 1)
-        ],
+        "slots": slots_view(db, character),
         "hitDice": {"sides": die, "remaining": character.level - character.hit_dice_spent}
         if die and character.level else None,
     }

@@ -40,3 +40,7 @@ Der erste Schritt für **0.6** ergänzt manuellen Fog of War pro Karte. Migratio
 Mit Migration `0012` erhält jede Karte einen einstellbaren Sichtradius. Erkundung erlaubt Spielern Schritte in benachbarte verdeckte Felder. Der Server speichert die neue Position und die dabei aufgedeckten Flächen gemeinsam. [Kurzanleitung zu Fog of War](QUICKSTART.md#fog-of-war)
 
 Initiative und Zugwechsel sind direkt auf der Battle Map verfügbar. Die Spielleitung übernimmt die platzierten Tokens in eine Begegnung. Mitspielende würfeln in der Vorbereitung für freigegebene Figuren. Beim Kampfstart würfelt der Server alle offenen Initiativen und synchronisiert die sichtbare Reihenfolge. [Kurzanleitung zum Kartenkampf](QUICKSTART.md#auf-der-karte-angreifen)
+
+Beim Zauberkampf auf der Karte verbucht der Server den gewählten normalen Zauberplatz und den Schaden in derselben Transaktion. Für ausgewählte Einzelzielzauber sind Trefferwürfe, Rettungswürfe und Schadensskalierung hinterlegt. [Zauber auf ein Ziel wirken](QUICKSTART.md#zauber-auf-ein-ziel-wirken)
+
+Das 2024-Regelpaket liefert maschinenlesbare Schadensregeln für elf Zauber. Die Spielleitung kann eigene Zauberregeln pflegen und Fähigkeiten mit Rettungswurf und festem SG konfigurieren. Migration `0013` ergänzt Rettungswurfprofile und übernimmt Monsterattribute aus den bereits importierten PostgreSQL-Rohdaten. [Kampfregeln für Zauber und Fähigkeiten](RULES.md#kampfregeln-für-zauber-und-fähigkeiten)

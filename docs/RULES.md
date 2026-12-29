@@ -26,6 +26,22 @@ Aktiviere mit dem Betriebskonto in der Quellkampagne **DM-Dashboard → Kampagne
 
 Der gemeinsame Katalog erscheint in den Stammdaten. Mitspielende können aus dem Inventar Gegenstände anfragen und im Tab **Zauber** den Katalog durchsuchen. Die Spielleitung kann dort Zauber manuell zuordnen. Bei der ersten Verwendung eines gemeinsamen Eintrags erstellt die App eine lokale Kopie mit Herkunft und verwendet sie für spätere Anfragen und Zuordnungen erneut. Der Katalog bevorzugt eine vorhandene lokale Kopie. Die Regelversion einer Kampagne steuert ihre Berechnungen, die freigegebenen Katalogdaten kommen aus der Quellkampagne.
 
+## Kampfregeln für Zauber und Fähigkeiten
+
+Das 2024-Paket enthält strukturierte Regeln für die Schadensauswertung einzelner Ziele. Die App ordnet sie über den englischen Zaubernamen und den Grad zu und verwendet fünf Fuß pro Rasterfeld. Die Beschreibung im Katalog dient als Nachschlagetext. Unter **Kampfregel** steht die Auswertung, die der Kartenkampf verwendet. [SRD 5.2.1, Zauberbeschreibungen](https://media.dndbeyond.com/compendium-images/srd/5.2/SRD_CC_v5.2.1.pdf#page=108)
+
+| Auswertung | Zauber im 2024-Paket |
+| --- | --- |
+| Trefferwurf gegen Rüstungsklasse | Chill Touch, Fire Bolt, Guiding Bolt, Poison Spray, Ray of Frost, Ray of Sickness, Shocking Grasp |
+| Rettungswurf mit halbem Schaden bei Erfolg | Hellish Rebuke (Geschicklichkeit), Inflict Wounds (Konstitution) |
+| Rettungswurf mit 0 Schaden bei Erfolg | Sacred Flame (Geschicklichkeit), Vicious Mockery (Weisheit) |
+
+Die Zauberwerte verwenden bei unterstützten Klassen das Klassenattribut und den Übungsbonus. Ein höherer normaler Zauberplatz erhöht den Schaden bei Guiding Bolt, Hellish Rebuke, Inflict Wounds und Ray of Sickness. Der Schaden der hinterlegten Zaubertricks steigt bei Stufe 5, 11 und 17. Legacy und SRD 5.1 verwenden weiter ihre bestehenden vier Kampfregeln für Fire Bolt, Guiding Bolt, Hellish Rebuke und Sacred Flame.
+
+Die Spielleitung pflegt eigene Kampfregeln pro Zaubereintrag. Bei der ersten Zuordnung eines gemeinsamen Zaubers übernimmt die lokale Kopie seine aktuelle Kampfregel. Die Spielleitung kann bereits vorhandene lokale Kopien einzeln bearbeiten. Waffen- und Fähigkeitsprofile werden pro Charakter oder Monster gespeichert. Bei einem Fähigkeitsprofil mit Rettungswurf hinterlegt die Spielleitung einen festen SG. Für Monster übernimmt die Datenbank gültige Attributswerte aus dem Legacy-Import. Ein kompletter Rettungswurfbonus lässt sich pro Attribut hinterlegen. [Kurzanleitung zum Einrichten](QUICKSTART.md#eigene-zauber-und-fähigkeiten-automatisieren)
+
+Flächenziele, Konzentration, Zaubervoraussetzungen wie Reaktionsauslöser, Heilung, Spezialressourcen sowie Zustände und weitere Zusatzeffekte wertet ihr am Spieltisch aus. Bei ausgewählten Zaubern erinnert der Angriffsdialog an den Zusatzeffekt.
+
 ## Stufenaufstieg verwenden
 
 1. Öffne den Charakterbogen und den Tab **Stufenaufstieg**. Die Spielleitung kann Aufstiege speichern. In 2024-Kampagnen können Mitspielende für ihre freigegebenen Figuren eine Vorschau berechnen.

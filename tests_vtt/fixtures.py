@@ -38,8 +38,9 @@ def create_legacy_fixture(path: Path) -> None:
             CREATE TABLE maps (map_id INTEGER, map_name TEXT);
             INSERT INTO maps VALUES ('', 'Alter Turm');
             CREATE TABLE enemies (enemy_id INTEGER, name TEXT, hp TEXT, ac INTEGER,
-                                  att_dexterity INTEGER, speed INTEGER, xp INTEGER, portrait_id TEXT);
-            INSERT INTO enemies VALUES (1, 'Moorläufer', '2d6+2', 13, 0, 30, 50, 'moorlaeufer.jpg');
+                                  att_dexterity INTEGER, speed INTEGER, xp INTEGER, portrait_id TEXT,
+                                  att_constitution INTEGER, att_wisdom INTEGER);
+            INSERT INTO enemies VALUES (1, 'Moorläufer', '2d6+2', 13, 0, 30, 50, 'moorlaeufer.jpg', 14, 8);
             CREATE TABLE enemy_attacks (enemy_id INTEGER, attack_id INTEGER, attack_name TEXT, attack_description TEXT);
             INSERT INTO enemy_attacks VALUES (1, 1, 'Hieb', 'Treffer im Nahkampf.');
             CREATE TABLE map_enemies (map_id INTEGER, creature_id INTEGER, ind_name TEXT, hp INTEGER);

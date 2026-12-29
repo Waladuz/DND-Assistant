@@ -2,17 +2,26 @@ import { Crosshair, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { type AttackKind, type AttackProfile, type BattleMapView, type BattleToken, type CharacterSheet,
   type MapAttackResult } from "./api";
+import { abilityNames } from "./CharacterStats";
 import { Alert, Loading, useResource } from "./ui";
 
 type RunMapCommand = (action: string, payload: object) => Promise<boolean>;
 
 const kindNames: Record<AttackKind, string> = { weapon: "Waffe", spell: "Zauber", ability: "Fähigkeit" };
-const outcomes = { critical: "Kritischer Treffer", hit: "Treffer", miss: "Fehlschlag", manual: "Schaden erfasst" };
+const outcomes = { critical: "Kritischer Treffer", hit: "Treffer", miss: "Fehlschlag", manual: "Schaden erfasst",
+  saved: "Rettungswurf gelungen", failed_save: "Rettungswurf misslungen" };
 
-export type AttackInput = { bonusDamage?: number; manualDamage?: number; manualRoll?: { attackBonus: number; damage: string } };
+export type AttackInput = {
+  bonusDamage?: number; manualDamage?: number; manualRoll?: { attackBonus: number; damage: string };
+  slotLevel?: number | null; saveBonus?: number;
+};
 
 function signed(value: number) {
   return value >= 0 ? `+${value}` : String(value);
+}
+
+function saveLabel(ability: string) {
+  return abilityNames[ability as keyof typeof abilityNames]?.[0] ?? ability;
 }
 
 function reach(grid: BattleMapView["grid"], a: BattleToken, b: BattleToken) {
@@ -23,30 +32,62 @@ function reach(grid: BattleMapView["grid"], a: BattleToken, b: BattleToken) {
 }
 
 function AttackReceipt({ result }: { result: MapAttackResult }) {
-  const { hitRoll, damage } = result;
+  const { hitRoll, damage, savingThrow, spellSlot } = result;
   return <section className="attack-receipt" role="status">
     <h3>{outcomes[result.outcome]}</h3>
     <p>{result.attacker} setzt {result.profile} gegen {result.target} ein.</p>
     <dl>
       {hitRoll && <div><dt>Trefferwurf</dt><dd>W20 {hitRoll.die} {signed(hitRoll.bonus)} = <strong>{hitRoll.total}</strong>
         {result.armorClass !== undefined && <> · RK {result.armorClass}</>}</dd></div>}
+      {savingThrow && <div><dt>Rettungswurf</dt><dd>{saveLabel(savingThrow.ability)} · SG {savingThrow.dc}
+        {savingThrow.roll && <> · W20 {savingThrow.roll.die} {signed(savingThrow.roll.bonus)} =
+          {" "}<strong>{savingThrow.roll.total}</strong></>}</dd></div>}
       {damage && <>
         {damage.rolls.length > 0 && <div><dt>Schadenswurf</dt><dd>[{damage.rolls.join(", ")}] {signed(damage.modifier)}</dd></div>}
         {damage.bonus !== undefined && <div><dt>Zusatzschaden</dt><dd>{signed(damage.bonus)}</dd></div>}
         <div><dt>Schaden gesamt</dt><dd><strong>{damage.total}</strong>
+          {damage.beforeSave !== undefined && <> · halbiert von {damage.beforeSave}</>}
           {result.hpLost !== undefined && <> · −{result.hpLost} TP
             {Boolean(result.tempHpLost) && <> · −{result.tempHpLost} temporäre TP</>}</>}</dd></div>
       </>}
+      {spellSlot && <div><dt>Zauberplatz verbraucht</dt><dd>Grad {spellSlot.level} · {spellSlot.remaining} frei</dd></div>}
     </dl>
     {result.targetDefeated && <p>{result.target} hat 0 TP.</p>}
   </section>;
 }
 
-function AttackInputs({ profile, busy }: { profile: AttackProfile; busy: boolean }) {
+function AttackInputs({ profile, dm, busy }: { profile: AttackProfile; dm: boolean; busy: boolean }) {
   const [direct, setDirect] = useState(!profile.canEnterRoll);
+  const casting = profile.casting;
+  const availableSlots = casting?.slots.filter((entry) => entry.remaining > 0) ?? [];
+  const firstSlot = availableSlots[0]?.level.toString() ?? "";
+  const [pickedSlot, setPickedSlot] = useState(firstSlot);
+  const selectedSlot = (dm && pickedSlot === "free") || availableSlots.some(({ level }) => String(level) === pickedSlot)
+    ? pickedSlot : firstSlot;
   if (profile.mode === "effect") return <p>Werte den Effekt dieses Zaubers am Spieltisch aus.</p>;
   const manual = profile.mode === "manual";
+  const save = profile.savingThrow;
+  const needsSlot = casting !== undefined && casting.level > 0;
+  const blocked = busy || (needsSlot && !selectedSlot);
   return <>
+    {profile.tableNote && <p className="source-note">{profile.tableNote}</p>}
+    {profile.setupHint && <p className="source-note">{profile.setupHint}</p>}
+    {needsSlot && <>
+      <label>Zauberplatz
+        <select name="slotLevel" value={selectedSlot} disabled={busy || (!availableSlots.length && !dm)} required
+          onChange={(event) => setPickedSlot(event.target.value)}>
+          <option value="" disabled>Platz für Grad {casting.level} oder höher wählen</option>
+          {casting.slots.map(({ level, remaining }) => <option key={level} value={level} disabled={remaining === 0}>
+            Grad {level} · {remaining} frei
+          </option>)}
+          {dm && <option value="free">Ohne Zauberplatz</option>}
+        </select>
+      </label>
+      {!dm && availableSlots.length === 0 && <small className="source-note">Keine passenden Zauberplätze verfügbar.</small>}
+      {Boolean(profile.extraDicePerSlot) && <small className="source-note">
+        Je Platzgrad über {casting.level} +{profile.extraDicePerSlot} Schadenswürfel.
+      </small>}
+    </>}
     {manual && profile.canEnterRoll && <label>Auswertung
       <select value={direct ? "direct" : "roll"} onChange={(event) => setDirect(event.target.value === "direct")} disabled={busy}>
         <option value="roll">Treffer und Schaden würfeln</option>
@@ -57,17 +98,22 @@ function AttackInputs({ profile, busy }: { profile: AttackProfile; busy: boolean
       <label>Manueller Schaden<input name="manualDamage" type="number" min={0} max={9999} required disabled={busy}
         aria-describedby="manual-damage-hint" /><small id="manual-damage-hint">Trage den am Spieltisch ermittelten Gesamtschaden ein.</small>
       </label>
-      <button className="button primary" disabled={busy}>Schaden anwenden</button>
+      <button className="button primary" disabled={blocked}>Schaden anwenden</button>
     </> : <>
       {manual && <div className="map-coordinate-grid">
         <label>Angriffsbonus<input name="manualBonus" type="number" min={-99} max={99} defaultValue={profile.attackBonus ?? 0}
           required disabled={busy} /></label>
         <label>Schadenswürfel<input name="manualDice" placeholder="1d8+3" maxLength={16} required disabled={busy} /></label>
       </div>}
+      {save && dm && <label>Rettungswurfbonus des Ziels (optional)
+        <input name="saveBonus" type="number" min={-99} max={99} disabled={busy} />
+        <small className="source-note">Ein Eintrag ersetzt den Bonus aus den Zielwerten.</small>
+      </label>}
       <label>Zusatzschaden (optional)<input name="bonusDamage" type="number" min={0} max={9999} placeholder="0"
-        disabled={busy} aria-describedby="bonus-damage-hint" /><small id="bonus-damage-hint">Fester Bonus bei einem Treffer.</small></label>
-      <button className="button primary" disabled={busy}><Crosshair size={18} />
-        {busy ? "Würfelt …" : "Angriff würfeln"}
+        disabled={busy} aria-describedby="bonus-damage-hint" /><small id="bonus-damage-hint">{save ?
+          "Zählt zum Schadenswurf vor einer Halbierung." : "Fester Bonus bei einem Treffer."}</small></label>
+      <button className="button primary" disabled={blocked}><Crosshair size={18} />
+        {busy ? "Würfelt …" : save ? "Rettungswurf würfeln" : "Angriff würfeln"}
       </button>
     </>}
   </>;
@@ -83,7 +129,7 @@ export function AttackDialog({ scene, attacker, target, result, busy, failure, o
   const options = attacker.attacks.filter((attack) => attack.available);
   const inRange = (attack: AttackProfile) => attack.rangeCells === null || attack.rangeCells >= distance;
   function initialChoice(choices: AttackProfile[]) {
-    return (choices.find((attack) => attack.mode === "roll" && inRange(attack))
+    return (choices.find((attack) => (attack.mode === "roll" || attack.mode === "save") && inRange(attack))
       ?? choices.find((attack) => attack.mode === "manual" && inRange(attack))
       ?? choices.find((attack) => attack.mode === "effect"))?.id ?? "";
   }
@@ -103,12 +149,17 @@ export function AttackDialog({ scene, attacker, target, result, busy, failure, o
     event.preventDefault();
     if (!ready || !action || action.mode === "effect" || busy) return;
     const form = new FormData(event.currentTarget);
+    const input: AttackInput = {};
+    const slot = form.get("slotLevel");
+    if (slot) input.slotLevel = slot === "free" ? null : Number(slot);
+    const saveBonus = form.get("saveBonus");
+    if (typeof saveBonus === "string" && saveBonus !== "") input.saveBonus = Number(saveBonus);
     if (form.has("manualDamage")) {
-      onRoll(action, { manualDamage: Number(form.get("manualDamage")) });
+      onRoll(action, { ...input, manualDamage: Number(form.get("manualDamage")) });
       return;
     }
     const bonusDamage = Number(form.get("bonusDamage"));
-    const input: AttackInput = bonusDamage ? { bonusDamage } : {};
+    if (bonusDamage) input.bonusDamage = bonusDamage;
     if (action.mode === "manual") {
       input.manualRoll = { attackBonus: Number(form.get("manualBonus")), damage: String(form.get("manualDice")) };
     }
@@ -146,7 +197,10 @@ export function AttackDialog({ scene, attacker, target, result, busy, failure, o
               disabled={busy || (profile.mode !== "effect" && !inRange(profile))} onChange={() => setPicked(profile.id)} />
             <span><strong>{profile.name}</strong>
               <small>{kindNames[profile.kind]}
+                {profile.casting && (profile.casting.level ? ` · Grad ${profile.casting.level}` : " · Zaubertrick")}
                 {profile.mode === "roll" && profile.attackBonus !== null && <> · Angriff {signed(profile.attackBonus)} · Schaden {profile.damage}</>}
+                {profile.savingThrow && <> · {saveLabel(profile.savingThrow.ability)}-Rettungswurf SG {profile.savingThrow.dc}
+                  {" · "}{profile.damage} Schaden{profile.savingThrow.halfOnSuccess ? " · halber Schaden bei Erfolg" : " bei Fehlschlag"}</>}
                 {profile.mode === "manual" && " · Manuelle Auswertung"}
                 {profile.mode === "effect" && " · Effekt"}
                 {profile.rangeCells !== null && <> · {profile.rangeCells} {profile.rangeCells === 1 ? "Feld" : "Felder"}</>}
@@ -156,7 +210,7 @@ export function AttackDialog({ scene, attacker, target, result, busy, failure, o
         {choices.length === 0 && <p>Für diese Figur ist derzeit kein Angriff verfügbar.</p>}
         {choices.length > 0 && choices.every((profile) => profile.mode !== "effect" && !inRange(profile)) &&
           <p>Das Ziel ist außer Reichweite. Schließe das Fenster, um den Token zu bewegen.</p>}
-        {action && <AttackInputs key={action.id} profile={action} busy={busy} />}
+        {action && <AttackInputs key={action.id} profile={action} dm={scene.role === "DM"} busy={busy} />}
       </>}
     </form>}
     {result && <button type="button" className="button secondary" onClick={onClose}>Schließen</button>}
@@ -169,6 +223,7 @@ function ProfileEditor({ profile, sheet, busy, onSave, onCancel }: {
 }) {
   const [kind, setKind] = useState<AttackKind>(profile?.kind ?? "weapon");
   const [name, setName] = useState(profile?.name ?? "");
+  const [usesSave, setUsesSave] = useState(Boolean(profile?.savingThrow));
   const weapons = [...new Map(sheet?.items.filter((item) => item.category === "weapon").map((item) => [item.itemId, item])).values()];
   const sources = kind === "weapon" ? weapons.map((item) => ({ id: item.itemId, name: item.name })) : sheet?.spells ?? [];
 
@@ -178,6 +233,8 @@ function ProfileEditor({ profile, sheet, busy, onSave, onCancel }: {
     const source = form.get("source") || null;
     await onSave({ profileId: profile?.id ?? null, profileRevision: profile?.revision ?? null,
       name, kind, attackBonus: Number(form.get("bonus")), damage: form.get("damage"), rangeCells: Number(form.get("reach")),
+      saveAbility: usesSave ? form.get("saveAbility") : null, saveDc: usesSave ? Number(form.get("saveDc")) : null,
+      halfOnSuccess: usesSave && form.has("halfOnSuccess"),
       itemId: kind === "weapon" ? source : null, spellId: kind === "spell" ? source : null });
   }
 
@@ -193,10 +250,22 @@ function ProfileEditor({ profile, sheet, busy, onSave, onCancel }: {
       </select>
     </label>}
     <label>Angriffsname<input name="name" value={name} onChange={(event) => setName(event.target.value)} maxLength={120} required /></label>
+    <label>Auswertung<select value={usesSave ? "save" : "attack"} onChange={(event) => setUsesSave(event.target.value === "save")}>
+      <option value="attack">Trefferwurf</option>
+      <option value="save">Rettungswurf</option>
+    </select></label>
     <div className="map-coordinate-grid">
-      <label>Angriffsbonus<input name="bonus" type="number" min={-99} max={99} defaultValue={profile?.attackBonus ?? 0} required /></label>
+      {usesSave ? <>
+        <label>Rettungswurfattribut<select name="saveAbility" defaultValue={profile?.savingThrow?.ability ?? "dexterity"}>
+          {Object.entries(abilityNames).map(([ability, [label]]) => <option value={ability} key={ability}>{label}</option>)}
+        </select></label>
+        <label>Schwierigkeitsgrad<input name="saveDc" type="number" min={1} max={99}
+          defaultValue={profile?.savingThrow?.dc ?? 13} required /></label>
+      </> : <label>Angriffsbonus<input name="bonus" type="number" min={-99} max={99} defaultValue={profile?.attackBonus ?? 0} required /></label>}
       <label>Reichweite in Feldern<input name="reach" type="number" min={1} max={1024} defaultValue={profile?.rangeCells ?? 1} required /></label>
     </div>
+    {usesSave && <label className="checkbox"><input type="checkbox" name="halfOnSuccess"
+      defaultChecked={profile?.savingThrow?.halfOnSuccess} /> Halber Schaden bei Erfolg</label>}
     <label>Schaden<input name="damage" defaultValue={profile?.damage ?? ""} placeholder="1d8+3" maxLength={16} required />
       <small>Würfel wie 1d8+3 oder fester Schaden wie 5</small>
     </label>
@@ -231,7 +300,9 @@ export function AttackProfiles({ token, campaignId, run, busy }: {
     <ul className="attack-profiles">
       {token.attacks.filter((profile) => profile.editable).map((profile) => <li key={profile.id}>
         <strong>{profile.name}</strong>
-        <small>{kindNames[profile.kind]} · {signed(profile.attackBonus ?? 0)} · {profile.damage} · {profile.rangeCells}
+        <small>{kindNames[profile.kind]} · {profile.savingThrow
+          ? `${saveLabel(profile.savingThrow.ability)}-Rettungswurf SG ${profile.savingThrow.dc}`
+          : signed(profile.attackBonus ?? 0)} · {profile.damage} · {profile.rangeCells}
           {profile.rangeCells === 1 ? " Feld" : " Felder"}{!profile.available && " · Derzeit nicht verfügbar"}</small>
         <div className="form-actions">
           <button type="button" className="text-button" disabled={busy} onClick={() => setEditing(profile)}>Bearbeiten</button>

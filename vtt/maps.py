@@ -35,7 +35,11 @@ FIELDS = {
     "roll_initiative": {"participantId", "roll"},
     **{action: {"encounterId"} for action in ENCOUNTER_ACTIONS},
 }
-ATTACK_MODIFIERS = {"bonusDamage", "manualDamage", "manualRoll"}
+ATTACK_MODIFIERS = {"bonusDamage", "manualDamage", "manualRoll", "saveBonus", "slotLevel"}
+OPTIONAL_FIELDS = {
+    "attack": ATTACK_MODIFIERS,
+    "save_attack_profile": {"saveAbility", "saveDc", "halfOnSuccess"},
+}
 TOKEN_LIMIT = 100
 TOKEN_PORTRAIT_MATCH = and_(
     TokenPortrait.campaign_id == MapToken.campaign_id,
@@ -106,8 +110,9 @@ def map_view(db: Session, board: BattleMap, actor: User, role: str) -> dict:
                  .select_from(MapToken).outerjoin(TokenPortrait, TOKEN_PORTRAIT_MATCH)
                  .outerjoin(Character, Character.id == MapToken.character_id)
                  .outerjoin(Participant, map_combat.participant_match(board))
-                 .options(load_only(Character.hp_current, Character.hp_max, Character.temp_hp,
-                                    Character.level, Character.revision, Character.active),
+                 .options(load_only(Character.hp_current, Character.hp_max, Character.temp_hp, Character.campaign_id,
+                                    Character.level, Character.class_name, Character.revision, Character.active,
+                                    Character.spent_slots),
                           load_only(Participant.hp_current, Participant.hp_max))
                  .where(MapToken.map_id == board.id).order_by(MapToken.name, MapToken.id))
     if role != Role.DM:
@@ -440,7 +445,7 @@ def command(db: Session, campaign_id: UUID, map_id: UUID, actor: User, operation
     if not isinstance(action, str) or action not in FIELDS or not isinstance(payload, dict):
         raise invalid("Unbekannte Kartenaktion oder ungültige Felder.")
     required = FIELDS[action]
-    allowed = required | ATTACK_MODIFIERS if action == "attack" else required
+    allowed = required | OPTIONAL_FIELDS.get(action, set())
     if not required <= payload.keys() <= allowed:
         raise invalid("Unbekannte Kartenaktion oder ungültige Felder.")
     board, role = access_map(db, campaign_id, map_id, actor, write=True)
@@ -462,10 +467,8 @@ def command(db: Session, campaign_id: UUID, map_id: UUID, actor: User, operation
     if previous:
         if previous.inputs != inputs:
             raise VttError(409, "operation_conflict", "Diese Kartenaktion wurde bereits mit anderen Werten ausgeführt.")
-        result = previous.result or {}
-        if result and role != Role.DM:
-            result = {key: value for key, value in result.items() if key not in ("armorClass", "hpLost", "tempHpLost")}
-        return {**map_view(db, board, actor, role), **({"attack": result} if result else {})}, []
+        view = {"attack": map_combat.attack_view(previous.result, dm=role == Role.DM)} if previous.result else {}
+        return {**map_view(db, board, actor, role), **view}, []
     was_published = board.published
     changed = True
     result = None
@@ -521,6 +524,9 @@ def command(db: Session, campaign_id: UUID, map_id: UUID, actor: User, operation
                     related = MapToken.character_id == target.character_id
                 elif target.participant_id:
                     related = MapToken.participant_id == target.participant_id
+                if result and result.get("spellSlot"):
+                    caster = MapToken.character_id == token.character_id
+                    related = or_(related, caster) if related is not None else caster
     if changed:
         board.revision += 1
         if action in ("fog_settings", "fog_area", "fog_reset"):
@@ -532,4 +538,5 @@ def command(db: Session, campaign_id: UUID, map_id: UUID, actor: User, operation
         affected.extend(entry for entry in maps_with_tokens(db, campaign_id, related) if entry[0] != map_id)
     if changed_encounter is not None:
         affected.extend(entry for entry in maps_for_encounter(db, campaign_id, changed_encounter) if entry not in affected)
-    return {**map_view(db, board, actor, role), **({"attack": result} if result else {})}, affected
+    view = {"attack": map_combat.attack_view(result, dm=role == Role.DM)} if result else {}
+    return {**map_view(db, board, actor, role), **view}, affected

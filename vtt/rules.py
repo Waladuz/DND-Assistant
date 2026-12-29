@@ -75,6 +75,15 @@ def dice_terms(expression: str) -> tuple[int, int, int]:
     return count, int(match[2]), int(match[3] or "0")
 
 
+def damage_expression(value) -> str:
+    if not isinstance(value, str) or len(value) > 16:
+        raise ValueError("Invalid damage expression")
+    expression = value.strip().lower()
+    if re.fullmatch(r"[0-9]{1,4}", expression) is None:
+        dice_terms(expression)
+    return expression
+
+
 def roll_expression(expression: str, *, critical: bool = False) -> dict:
     count, sides, modifier = dice_terms(expression)
     if critical:
@@ -83,19 +92,21 @@ def roll_expression(expression: str, *, critical: bool = False) -> dict:
     return {"expression": expression.lower(), "rolls": rolls, "modifier": modifier, "total": sum(rolls) + modifier}
 
 
+def roll_damage(expression: str, *, critical: bool = False) -> dict:
+    if expression.isdecimal():
+        fixed = int(expression)
+        return {"expression": expression, "rolls": [], "modifier": fixed, "total": fixed}
+    return roll_expression(expression, critical=critical)
+
+
 def attack_roll(bonus: int, armor_class: int, damage_expression: str) -> dict:
     die = roll_die(20)
     total = die + bonus
     hit = die == 20 or (die != 1 and total >= armor_class)
     critical = die == 20
-    damage = None
-    if hit:
-        if damage_expression.isdecimal():
-            fixed = int(damage_expression)
-            damage = {"expression": damage_expression, "rolls": [], "modifier": fixed, "total": fixed}
-        else:
-            damage = roll_expression(damage_expression, critical=critical)
-            damage["total"] = max(0, damage["total"])
+    damage = roll_damage(damage_expression, critical=critical) if hit else None
+    if damage is not None:
+        damage["total"] = max(0, damage["total"])
     return {"hitRoll": {"die": die, "bonus": bonus, "total": total},
             "outcome": "critical" if critical else "hit" if hit else "miss", "damage": damage}
 

@@ -239,17 +239,28 @@ export interface BattleToken {
 
 export type AttackKind = "weapon" | "spell" | "ability";
 
+interface MapSavingThrow {
+  ability: string;
+  dc: number;
+  halfOnSuccess: boolean;
+}
+
 export interface AttackProfile {
   id: string;
   name: string;
   kind: AttackKind;
-  mode: "roll" | "manual" | "effect";
+  mode: "roll" | "save" | "manual" | "effect";
   attackBonus: number | null;
   damage: string | null;
   rangeCells: number | null;
   revision: number;
   available: boolean;
   canEnterRoll?: boolean;
+  casting?: { level: number; slots: { level: number; maximum: number; remaining: number }[] };
+  savingThrow?: MapSavingThrow;
+  extraDicePerSlot?: number;
+  tableNote?: string;
+  setupHint?: string;
   editable?: boolean;
   itemId?: string | null;
   spellId?: string | null;
@@ -260,8 +271,10 @@ export interface MapAttackResult {
   target: string;
   profile: string;
   hitRoll: { die: number; bonus: number; total: number } | null;
-  outcome: "miss" | "hit" | "critical" | "manual";
-  damage: { expression: string; rolls: number[]; modifier: number; total: number; bonus?: number } | null;
+  outcome: "miss" | "hit" | "critical" | "manual" | "saved" | "failed_save";
+  damage: { expression: string; rolls: number[]; modifier: number; total: number; bonus?: number; beforeSave?: number } | null;
+  savingThrow?: MapSavingThrow & { roll?: { die: number; bonus: number; total: number } };
+  spellSlot?: { level: number; remaining: number };
   targetDefeated: boolean;
   armorClass?: number;
   hpLost?: number;

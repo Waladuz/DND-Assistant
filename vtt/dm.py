@@ -7,13 +7,15 @@ from sqlalchemy.orm import Session
 from .campaigns import campaign_view, require_membership, require_ruleset
 from .catalog import CATALOG_MODELS, catalog_scope, catalog_view
 from .character_options import class_selection, class_skills, optional_name, options_view
+from .combat_options import monster_base_saves
 from .errors import VttError, invalid, not_found
 from .identity import validated_label
 from .legacy_snapshot import pg_text
-from .models import Campaign, Character, CharacterStat, Encounter, Membership, Monster, MonsterAction, Role, User
+from .models import Campaign, Character, CharacterStat, Encounter, Membership, Monster, MonsterAction, Role, SpellDefinition, User
 from .play import INTEGER_MAX, INTEGER_MIN, integer
 from .rulebooks import LEGACY
 from .rules import ABILITIES, ability_modifier
+from .spell_rules import default_rule, validate_override
 
 ITEM_CATEGORIES = ("weapon", "armor", "tool", "replenishable", "other")
 
@@ -145,7 +147,20 @@ def monster_view(db: Session, monster: Monster) -> dict:
         "dexterity": monster.dexterity, "speed": monster.speed, "experience": monster.experience,
         "notes": monster.notes, "hpFormula": monster.hp_formula, "revision": monster.revision,
         "actions": action_views(db, monster.id),
+        "baseSavingThrows": monster_base_saves(monster), "saveOverrides": monster.save_overrides,
     }
+
+
+def library_view(db: Session, kind: str, record, campaign_id: UUID) -> dict:
+    if kind == "monsters":
+        return monster_view(db, record)
+    view = catalog_view(record, campaign_id)
+    if isinstance(record, SpellDefinition):
+        ruleset = db.get(Campaign, campaign_id).ruleset_code
+        preset = default_rule(record.name, record.level, ruleset)
+        view["combatRule"] = (record.combat_data or {}).get("mapRule")
+        view["combatPreset"] = preset.view() if preset else None
+    return view
 
 
 def library_list(db: Session, campaign_id: UUID, actor: User, kind: str, query: str) -> list[dict]:
@@ -194,14 +209,20 @@ def library_values(kind: str, data: dict) -> tuple[dict, list[dict]]:
         not isinstance(action, dict) or action.keys() != {"name", "description"} for action in actions
     ):
         raise invalid("Ein Monster kann bis zu 30 Aktionen mit Name und Beschreibung haben.")
-    return {
+    values = {
         "name": name, "hp_max": integer(data["hpMax"], 1, 9999, "Trefferpunkte"),
         "armor_class": integer(data["armorClass"], 0, 100, "Rüstungsklasse"),
         "dexterity": None if data["dexterity"] is None else integer(data["dexterity"], 1, 40, "Geschicklichkeit"),
         "speed": integer(data["speed"], 0, 9999, "Bewegungsrate"),
         "experience": integer(data["experience"], 0, 2_147_483_647, "Erfahrung"),
         "notes": text_field(data["notes"], 20000, "Notizen"),
-    }, [{"name": validated_label(action["name"], "Der Aktionsname", 200),
+    }
+    if "saveOverrides" in data:
+        overrides = data["saveOverrides"]
+        if not isinstance(overrides, dict) or not overrides.keys() <= set(ABILITIES):
+            raise invalid("Verwende nur die sechs Attribute für Rettungswurfboni.")
+        values["save_overrides"] = {ability: integer(bonus, -99, 99, "Rettungswurfbonus") for ability, bonus in overrides.items()}
+    return values, [{"name": validated_label(action["name"], "Der Aktionsname", 200),
           "description": text_field(action["description"], 20000, "Aktionsbeschreibung")} for action in actions]
 
 
@@ -210,7 +231,12 @@ def save_library(db: Session, campaign_id: UUID, actor: User, kind: str, record_
     require_membership(db, campaign_id, actor.id, dm=True, lock=True)
     values, actions = library_values(kind, data)
     model = Monster if kind == "monsters" else CATALOG_MODELS[kind]
+    has_rule = kind == "spells" and "combatRule" in data
+    if has_rule:
+        rule = validate_override(data["combatRule"], values["level"])
     if revision is None:
+        if has_rule:
+            values["combat_data"] = {"mapRule": rule} if rule is not None else None
         record = db.scalar(insert(model).values(
             id=record_id, campaign_id=campaign_id, **values,
         ).on_conflict_do_nothing(index_elements=[model.id]).returning(model))
@@ -220,10 +246,20 @@ def save_library(db: Session, campaign_id: UUID, actor: User, kind: str, record_
                 kind == "monsters" and action_views(db, record_id) != actions
             ):
                 raise VttError(409, "operation_conflict", "Der Datensatz wurde bereits mit anderen Werten angelegt.")
-            return monster_view(db, prior) if kind == "monsters" else catalog_view(prior, campaign_id)
+            return library_view(db, kind, prior, campaign_id)
     else:
         record = get_library_record(db, campaign_id, kind, record_id, lock=True)
         revision_check(record, revision)
+        if kind == "spells":
+            metadata = dict(record.combat_data or {})
+            if has_rule:
+                if rule is None:
+                    metadata.pop("mapRule", None)
+                else:
+                    metadata["mapRule"] = rule
+                record.combat_data = metadata or None
+            elif values["level"] != record.level:
+                validate_override(metadata.get("mapRule"), values["level"])
         for key, value in values.items():
             setattr(record, key, value)
         record.revision += 1
@@ -233,4 +269,4 @@ def save_library(db: Session, campaign_id: UUID, actor: User, kind: str, record_
         db.execute(insert(MonsterAction), [
             {"monster_id": record_id, "position": position, **action} for position, action in enumerate(actions, 1)
         ])
-    return monster_view(db, record) if kind == "monsters" else catalog_view(record, campaign_id)
+    return library_view(db, kind, record, campaign_id)

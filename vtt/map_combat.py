@@ -3,17 +3,17 @@ from uuid import UUID, uuid4
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, load_only
 
-from . import map_fog, rules
-from .character_state import apply_damage
-from .combat_options import damage_expression, manual_option, spell_option, weapon_options
+from . import map_fog, rules, spell_combat
+from .character_state import apply_damage, slots_view
+from .combat_options import manual_option, spell_option, weapon_options
 from .dm import revision_check
 from .errors import VttError, invalid, not_found
 from .identity import validated_label
 from .models import (
-    AttackProfile, BattleMap, Character, CharacterAccess, CharacterItem, CharacterSpell, CharacterStat, Encounter,
+    AttackProfile, BattleMap, Campaign, Character, CharacterAccess, CharacterItem, CharacterSpell, CharacterStat, Encounter,
     ItemDefinition, MapToken, Monster, MonsterAction, Participant, Role, SpellDefinition, User,
 )
-from .play import integer, record, uuid_value
+from .play import boolean, change_slot, integer, record, uuid_value
 from .progression import proficiency_bonus
 
 PROFILE_KINDS = ("weapon", "spell", "ability")
@@ -43,7 +43,8 @@ def distance(board: BattleMap, attacker: MapToken, target: MapToken) -> int:
 def profiles_for(db: Session, campaign_id: UUID, controlled: list[tuple[MapToken, Character | None]], *, dm: bool) -> dict:
     if not controlled:
         return {}
-    character_ids = {character.id for _, character in controlled if character is not None}
+    characters = {character.id: character for _, character in controlled if character is not None}
+    character_ids = set(characters)
     monster_ids = {token.monster_id for token, _ in controlled if token.monster_id is not None}
     profiles = db.scalars(select(AttackProfile).where(
         AttackProfile.campaign_id == campaign_id,
@@ -62,7 +63,8 @@ def profiles_for(db: Session, campaign_id: UUID, controlled: list[tuple[MapToken
             items.setdefault(character_id, {})[item.id] = item
         for character_id, spell in db.execute(select(CharacterSpell.character_id, SpellDefinition)
                 .join(SpellDefinition, SpellDefinition.id == CharacterSpell.spell_id)
-                .options(load_only(SpellDefinition.name, SpellDefinition.level, SpellDefinition.range_text, SpellDefinition.combat_data))
+                .options(load_only(SpellDefinition.name, SpellDefinition.level, SpellDefinition.range_text,
+                                   SpellDefinition.combat_data, SpellDefinition.revision))
                 .where(CharacterSpell.campaign_id == campaign_id, CharacterSpell.character_id.in_(character_ids))
                 .order_by(SpellDefinition.name, SpellDefinition.id)):
             spells.setdefault(character_id, {})[spell.id] = spell
@@ -82,6 +84,7 @@ def profiles_for(db: Session, campaign_id: UUID, controlled: list[tuple[MapToken
                 manual_option(f"monster:{position}", name, "ability", revision, can_roll=True),
             )
 
+    slots = {key: slots_view(db, characters[key]) for key, entries in spells.items() if any(spell.level for spell in entries.values())}
     by_subject: dict[tuple[UUID | None, UUID | None], list[dict]] = {}
     item_overrides: set[tuple[UUID, UUID]] = set()
     spell_overrides: set[tuple[UUID, UUID]] = set()
@@ -93,6 +96,10 @@ def profiles_for(db: Session, campaign_id: UUID, controlled: list[tuple[MapToken
         view = {"id": str(profile.id), "name": profile.name, "kind": profile.kind, "attackBonus": profile.attack_bonus,
                 "damage": profile.damage_expression, "rangeCells": profile.range_cells, "revision": profile.revision,
                 "mode": "roll", "available": available}
+        if profile.save_ability:
+            view.update(mode="save", attackBonus=None, savingThrow={
+                "ability": profile.save_ability, "dc": profile.save_dc, "halfOnSuccess": profile.half_on_success,
+            })
         if dm:
             view["editable"] = True
             view["itemId"] = str(profile.item_id) if profile.item_id else None
@@ -101,8 +108,11 @@ def profiles_for(db: Session, campaign_id: UUID, controlled: list[tuple[MapToken
             item_overrides.add((profile.character_id, profile.item_id))
         if available and profile.spell_id is not None:
             spell_overrides.add((profile.character_id, profile.spell_id))
+            spell = spells[profile.character_id][profile.spell_id]
+            view["casting"] = spell_combat.casting_view(spell.level, slots.get(profile.character_id, []))
         by_subject.setdefault((profile.character_id, profile.monster_id), []).append(view)
 
+    ruleset = db.get(Campaign, campaign_id).ruleset_code if spells else None
     result = {}
     for token, character in controlled:
         options = list(by_subject.get((token.character_id, token.monster_id), []))
@@ -114,7 +124,9 @@ def profiles_for(db: Session, campaign_id: UUID, controlled: list[tuple[MapToken
                     options.extend(weapon_options(character, item, scores))
             for spell in spells.get(character.id, {}).values():
                 if (character.id, spell.id) not in spell_overrides:
-                    options.append(spell_option(character, spell, scores))
+                    option = spell_option(character, spell, scores, ruleset)
+                    option["casting"] = spell_combat.casting_view(spell.level, slots.get(character.id, []))
+                    options.append(option)
             if "strength" in scores and proficiency is not None:
                 modifier = scores["strength"]
                 options.append({"id": UNARMED_ID, "name": "Waffenloser Schlag", "kind": "ability", "mode": "roll",
@@ -156,7 +168,7 @@ def save_profile(db: Session, token: MapToken, data: dict) -> None:
     bonus = integer(data["attackBonus"], -99, 99, "Angriffsbonus")
     reach = integer(data["rangeCells"], 1, 1024, "Reichweite")
     try:
-        damage = damage_expression(data["damage"])
+        damage = rules.damage_expression(data["damage"])
     except ValueError:
         raise invalid("Gib Schaden wie 1d8+3 oder einen festen Wert an.") from None
     lock_profile_subject(db, token)
@@ -187,6 +199,19 @@ def save_profile(db: Session, token: MapToken, data: dict) -> None:
     profile.kind, profile.name = kind, name
     profile.attack_bonus, profile.range_cells, profile.damage_expression = bonus, reach, damage
     profile.item_id, profile.spell_id = item_id, spell_id
+    if {"saveAbility", "saveDc", "halfOnSuccess"} & data.keys():
+        ability = data.get("saveAbility")
+        half = boolean(data.get("halfOnSuccess", False))
+        if ability is None:
+            if data.get("saveDc") is not None or half:
+                raise invalid("Wähle ein Attribut für den Rettungswurf.")
+            profile.save_ability, profile.save_dc, profile.half_on_success = None, None, False
+        else:
+            if ability not in rules.ABILITIES:
+                raise invalid("Wähle ein gültiges Attribut für den Rettungswurf.")
+            profile.save_ability = ability
+            profile.save_dc = integer(data.get("saveDc"), 1, 99, "Rettungswurf-SG")
+            profile.half_on_success = half
 
 
 def remove_profile(db: Session, token: MapToken, data: dict) -> None:
@@ -238,7 +263,7 @@ def attack_outcome(profile: dict, armor_class: int | None, data: dict) -> dict:
             raise invalid("Trage den ausgewürfelten Schaden oder die Werte für den Angriff ein.")
         bonus = integer(values["attackBonus"], -99, 99, "Angriffsbonus")
         try:
-            dice = damage_expression(values["damage"])
+            dice = rules.damage_expression(values["damage"])
         except ValueError:
             raise invalid("Gib Schaden wie 1d8+3 oder einen festen Wert an.") from None
     else:
@@ -298,16 +323,32 @@ def resolve_attack(db: Session, board: BattleMap, actor: User, role: str, attack
     reach = distance(board, attacker, target)
     if profile["rangeCells"] is not None and reach > profile["rangeCells"]:
         raise invalid(f"Das Ziel ist {reach} Rasterfelder entfernt. Der Angriff reicht {profile['rangeCells']} Felder weit.")
-    if target_character is not None:
-        armor_class = target_character.base_ac
-        if armor_class is None:
-            dexterity = db.get(CharacterStat, (target_character.id, "ability", "dexterity"))
-            if dexterity is not None:
-                armor_class = 10 + rules.ability_modifier(dexterity.value)
+    dm = role == Role.DM
+    slot_level = spell_combat.selected_slot(profile, data, dm=dm)
+    profile = spell_combat.with_slot_damage(profile, slot_level)
+    armor_class = None
+    if profile["mode"] == "save":
+        result = spell_combat.resolve_save(db, profile, target_character, monsters.get(target.monster_id), data, dm=dm)
     else:
-        snapshot = target_participant.monster_snapshot if target_participant else None
-        armor_class = (snapshot or {}).get("armorClass", monsters[target.monster_id].armor_class)
-    result = attack_outcome(profile, armor_class, data)
+        if "saveBonus" in data:
+            raise invalid("Dieser Angriff verwendet keinen Rettungswurf.")
+        if target_character is not None:
+            armor_class = target_character.base_ac
+            if armor_class is None:
+                dexterity = db.get(CharacterStat, (target_character.id, "ability", "dexterity"))
+                if dexterity is not None:
+                    armor_class = 10 + rules.ability_modifier(dexterity.value)
+        else:
+            snapshot = target_participant.monster_snapshot if target_participant else None
+            armor_class = (snapshot or {}).get("armorClass", monsters[target.monster_id].armor_class)
+        result = attack_outcome(profile, armor_class, data)
+    operation = {"mapId": str(board.id), "mapOperationId": str(operation_id)}
+    if slot_level is not None:
+        assert attacker_character is not None
+        spent = change_slot(db, attacker_character, "spend_slot", slot_level)
+        result["spellSlot"] = {"level": slot_level, "remaining": spent["remaining"]}
+        record(db, attacker_character, actor, "map_spell_cast", uuid4(), operation,
+               {**result["spellSlot"], "summary": f"{profile['name']} gewirkt · Zauberplatz Grad {slot_level} verbraucht"})
     damage = result["damage"]["total"] if result["damage"] else 0
     lost, absorbed = min(before, damage), 0
     if damage and target_character is not None:
@@ -316,13 +357,20 @@ def resolve_attack(db: Session, board: BattleMap, actor: User, role: str, attack
         history = {"summary": f"{profile['name']} von {attacker.name} · {effect}"}
         if not map_fog.visibility(board).reveals(attacker.x, attacker.y):
             history["playerSummary"] = f"Angriff aus dem Nebel · {effect}"
-        record(db, target_character, actor, "map_damage", uuid4(),
-               {"mapId": str(board.id), "mapOperationId": str(operation_id)}, history)
+        record(db, target_character, actor, "map_damage", uuid4(), operation, history)
     elif damage:
         set_monster_hp(target, target_participant, encounter, before - lost)
     result.update(attacker=attacker.name, target=target.name, profile=profile["name"], targetDefeated=before == lost)
-    if role == Role.DM:
-        result.update(hpLost=lost, tempHpLost=absorbed)
-        if result["hitRoll"] is not None:
-            result["armorClass"] = armor_class
+    result.update(hpLost=lost, tempHpLost=absorbed)
+    if result["hitRoll"] is not None:
+        result["armorClass"] = armor_class
     return result
+
+
+def attack_view(result: dict, *, dm: bool) -> dict:
+    if dm:
+        return result
+    public = {key: value for key, value in result.items() if key not in ("armorClass", "hpLost", "tempHpLost")}
+    if "savingThrow" in public:
+        public["savingThrow"] = {key: value for key, value in public["savingThrow"].items() if key != "roll"}
+    return public

@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from .errors import invalid
 from .identity import validated_label
 from .rulebooks import CLASS_LABELS, RULEBOOKS, SRD_2014, resolve_subclass
-from .rules import SKILL_ABILITIES, class_key
+from .rules import ABILITIES, SKILL_ABILITIES, class_key
 
 
 @dataclass(frozen=True)
@@ -57,6 +57,14 @@ def training_for(ruleset: str, class_name: str | None) -> Training | None:
         added = SKILL_ADDITIONS_2024[code]
         return Training(training.limit, training.saves, tuple(skill for skill in training.skills if skill != added))
     return training
+
+
+def saving_throw_bonuses(ruleset: str, class_name: str | None, modifiers: dict[str, int], proficiency: int | None) -> dict[str, int]:
+    training = training_for(ruleset, class_name)
+    return {
+        ability: modifiers[ability] + ((proficiency or 0) if training and ability in training.saves else 0)
+        for ability in ABILITIES if ability in modifiers
+    }
 
 
 def options_view(ruleset: str) -> dict:

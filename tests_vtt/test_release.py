@@ -714,6 +714,180 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(rolled_manual.json["attack"]["hitRoll"]["total"], 14)
         self.assertEqual(self.call(self.dm_browser, "GET", self.sheet).json["hp"]["current"], 8)
 
+    def test_map_spells_spend_slots_once_and_resolve_saving_throws(self):
+        with self.factory.begin() as db:
+            hero = db.get(Character, self.character.id)
+            hero.level = 3
+            hero.class_name = "Cleric"
+            db.merge(CharacterStat(character_id=hero.id, kind="ability", code="wisdom", value=16))
+            for name, level, reach in (("Guiding Bolt", 1, 120), ("Hellish Rebuke", 1, 60), ("Sacred Flame", 0, 60)):
+                spell = SpellDefinition(id=uuid4(), campaign_id=self.campaign.id, name=name, level=level,
+                                        range_text=f"{reach} ft")
+                db.add(spell)
+                db.flush()
+                db.add(CharacterSpell(campaign_id=self.campaign.id, character_id=hero.id, spell_id=spell.id))
+        self.assertEqual(self.action(self.dm_browser, self.dm_csrf, "slot_override", {"limits": [1, 1] + [0] * 7}, 0).status_code, 200)
+        monster = self.call(self.dm_browser, "POST", self.path + "/dm/library/monsters", csrf=self.dm_csrf, json={
+            "id": str(uuid4()), "name": "Zauberprobe", "hpMax": 40, "armorClass": 12, "dexterity": 12,
+            "speed": 30, "experience": 0, "notes": "", "actions": [],
+        })
+        self.assertEqual(monster.status_code, 201)
+        path = self.combat_map()
+        for revision, (kind, subject) in enumerate((("character", str(self.character.id)), ("monster", monster.json["id"]))):
+            self.assertEqual(self.map_action(path, "add_token", {"kind": kind, "subjectId": subject}, revision).status_code, 200)
+        settings = {"name": "Zauberprobe", "cellWidth": 40, "cellHeight": 40, "originX": 0, "originY": 0,
+                    "gridVisible": True, "snap": True, "published": True}
+        self.assertEqual(self.map_action(path, "settings", settings, 2).status_code, 200)
+        player, joined = self.redeem(self.invite()["token"])
+        self.grant(joined.json["user"]["id"])
+        csrf = joined.json["csrfToken"]
+
+        def cast_input(name, **options):
+            view = self.call(player, "GET", path).json
+            caster = next(token for token in view["tokens"] if token["kind"] == "character")
+            target = next(token for token in view["tokens"] if token["kind"] == "monster")
+            profile = next(option for option in caster["attacks"] if option["name"] == name)
+            return {"tokenId": caster["id"], "targetId": target["id"], "profileId": profile["id"],
+                    "profileRevision": profile["revision"], **options}, view["revision"]
+
+        def cast(payload, revision, operation=None):
+            return self.map_action(path, "attack", payload, revision, browser=player, csrf=csrf, operation=operation)
+
+        def available_slots():
+            sheet = self.call(player, "GET", self.sheet).json
+            return [slot["remaining"] for slot in sheet["play"]["slots"][:2]]
+
+        bolt, revision = cast_input("Guiding Bolt", slotLevel=1)
+        operation = uuid4()
+        with patch("vtt.rules.roll_die", return_value=1) as die:
+            missed = cast(bolt, revision, operation)
+            replay = cast(bolt, revision, operation)
+        die.assert_called_once_with(20)
+        self.assertEqual(missed.status_code, 200, missed.json)
+        self.assertEqual(missed.json["attack"]["outcome"], "miss")
+        self.assertEqual(missed.json["attack"]["spellSlot"], {"level": 1, "remaining": 0})
+        self.assertEqual(replay.json["attack"], missed.json["attack"])
+        self.assertEqual(available_slots(), [0, 1])
+        spent, revision = cast_input("Guiding Bolt", slotLevel=1)
+        self.assertEqual(cast(spent, revision).status_code, 422)
+        self.assertEqual(cast({**spent, "slotLevel": None}, revision).status_code, 403)
+
+        rebuke, revision = cast_input("Hellish Rebuke", slotLevel=2, bonusDamage=2)
+        self.assertEqual(cast({**rebuke, "saveBonus": -20}, revision).status_code, 403)
+        self.assertEqual(available_slots(), [0, 1])
+        with patch("vtt.rules.roll_die", side_effect=[13, 3, 4, 4]):
+            saved = cast(rebuke, revision)
+        self.assertEqual(saved.status_code, 200, saved.json)
+        receipt = saved.json["attack"]
+        self.assertEqual(receipt["outcome"], "saved")
+        self.assertEqual(receipt["savingThrow"], {"ability": "dexterity", "dc": 13, "halfOnSuccess": True})
+        self.assertEqual((receipt["damage"]["expression"], receipt["damage"]["beforeSave"], receipt["damage"]["total"]), ("3d10", 13, 6))
+        self.assertEqual(receipt["spellSlot"], {"level": 2, "remaining": 0})
+        self.assertEqual(available_slots(), [0, 0])
+        target = next(token for token in self.call(self.dm_browser, "GET", path).json["tokens"] if token["id"] == rebuke["targetId"])
+        self.assertEqual(target["hp"]["current"], 34)
+        self.assertIn("Zauberplatz Grad 2 verbraucht", self.call(player, "GET", self.sheet).json["play"]["history"][0]["summary"])
+
+        flame, revision = cast_input("Sacred Flame")
+        with patch("vtt.rules.roll_die", return_value=10) as die:
+            avoided = self.map_action(path, "attack", {**flame, "saveBonus": 4}, revision)
+        die.assert_called_once_with(20)
+        self.assertEqual(avoided.status_code, 200, avoided.json)
+        receipt = avoided.json["attack"]
+        self.assertEqual(receipt["savingThrow"]["roll"], {"die": 10, "bonus": 4, "total": 14})
+        self.assertIsNone(receipt["damage"])
+        self.assertNotIn("spellSlot", receipt)
+        self.assertEqual(available_slots(), [0, 0])
+
+    def test_2024_spell_rules_and_dm_saving_throw_profiles(self):
+        spells = {}
+        with self.factory.begin() as db:
+            hero = db.get(Character, self.character.id)
+            hero.level, hero.class_name = 5, "Cleric"
+            db.merge(CharacterStat(character_id=hero.id, kind="ability", code="wisdom", value=16))
+            for name, level, reach in (("Poison Spray", 0, "10 ft"), ("Inflict Wounds", 1, "Touch")):
+                spell = SpellDefinition(id=uuid4(), campaign_id=self.campaign.id, name=name, level=level,
+                                        range_text=reach, combat_data={"effect": "Poison"})
+                db.add(spell)
+                db.flush()
+                spells[name] = spell.id
+                db.add(CharacterSpell(campaign_id=self.campaign.id, character_id=hero.id, spell_id=spell.id))
+        path = self.combat_map()
+        monster = self.call(self.dm_browser, "GET", self.path + "/dm/library/monsters").json[0]
+        for revision, (kind, subject) in enumerate((("character", str(self.character.id)), ("monster", monster["id"]))):
+            added = self.map_action(path, "add_token", {"kind": kind, "subjectId": subject}, revision)
+            self.assertEqual(added.status_code, 200, added.json)
+
+        def attack_input(name):
+            state = self.call(self.dm_browser, "GET", path).json
+            actor = next(token for token in state["tokens"] if token["kind"] == "character")
+            target = next(token for token in state["tokens"] if token["kind"] == "monster")
+            profile = next(option for option in actor["attacks"] if option["name"] == name)
+            return profile, {"tokenId": actor["id"], "targetId": target["id"], "profileId": profile["id"],
+                             "profileRevision": profile["revision"]}, state["revision"]
+
+        self.assertEqual(attack_input("Poison Spray")[0]["mode"], "manual")
+        with self.factory.begin() as db:
+            db.get(Campaign, self.campaign.id).ruleset_code = "srd-5.2.1"
+        spray, spray_input, revision = attack_input("Poison Spray")
+        self.assertEqual((spray["mode"], spray["attackBonus"], spray["damage"], spray["rangeCells"]), ("roll", 6, "2d12", 6))
+
+        spell_path = self.path + f"/dm/library/spells/{spells['Poison Spray']}"
+        record = self.call(self.dm_browser, "GET", spell_path).json
+        self.assertEqual(record["combatPreset"]["damage"], "1d12")
+        edit = {key: record[key] for key in ("name", "level", "school", "castingTime", "range", "duration", "description")}
+        override = {"resolution": "save", "damage": "1d4", "rangeCells": 6, "saveAbility": "wisdom", "scaleCantrip": True}
+        update = self.call(self.dm_browser, "PUT", spell_path, csrf=self.dm_csrf, json={
+            **edit, "expectedRevision": record["revision"], "combatRule": {**override, "damage": "20d4"},
+        })
+        self.assertEqual(update.status_code, 422)
+        configured = self.call(self.dm_browser, "PUT", spell_path, csrf=self.dm_csrf, json={
+            **edit, "expectedRevision": record["revision"], "combatRule": override,
+        })
+        self.assertEqual(configured.status_code, 200, configured.json)
+        self.assertEqual(attack_input("Poison Spray")[0]["savingThrow"]["ability"], "wisdom")
+        with patch("vtt.rules.roll_die") as die:
+            self.assertEqual(self.map_action(path, "attack", spray_input, revision).status_code, 409)
+        die.assert_not_called()
+        reset = self.call(self.dm_browser, "PUT", spell_path, csrf=self.dm_csrf, json={
+            **edit, "expectedRevision": configured.json["revision"], "combatRule": None,
+        })
+        self.assertEqual(reset.status_code, 200, reset.json)
+        self.assertEqual(attack_input("Poison Spray")[0]["damage"], "2d12")
+        with self.factory() as db:
+            self.assertEqual(db.get(SpellDefinition, spells["Poison Spray"]).combat_data, {"effect": "Poison"})
+
+        monster_path = self.path + f"/dm/library/monsters/{monster['id']}"
+        record = self.call(self.dm_browser, "GET", monster_path).json
+        self.assertEqual(record["baseSavingThrows"], {"constitution": 2, "wisdom": -1})
+        _, wounds, revision = attack_input("Inflict Wounds")
+        with patch("vtt.rules.roll_die", side_effect=[12, 5, 4, 4]):
+            hit = self.map_action(path, "attack", {**wounds, "slotLevel": 2}, revision)
+        self.assertEqual(hit.status_code, 200, hit.json)
+        receipt = hit.json["attack"]
+        self.assertEqual(receipt["savingThrow"]["roll"], {"die": 12, "bonus": 2, "total": 14})
+        self.assertEqual((receipt["outcome"], receipt["damage"]["expression"], receipt["damage"]["total"]), ("saved", "3d10", 6))
+        self.assertEqual(receipt["spellSlot"]["level"], 2)
+
+        edit = {key: record[key] for key in ("name", "hpMax", "armorClass", "dexterity", "speed", "experience", "notes", "actions")}
+        edited = self.call(self.dm_browser, "PUT", monster_path, csrf=self.dm_csrf, json={
+            **edit, "expectedRevision": record["revision"], "saveOverrides": {"wisdom": 4},
+        })
+        self.assertEqual(edited.status_code, 200, edited.json)
+        ability = {"tokenId": spray_input["tokenId"], "profileId": None, "profileRevision": None,
+                   "kind": "ability", "name": "Kraftprobe", "rangeCells": 1, "attackBonus": 0, "damage": "5",
+                   "itemId": None, "spellId": None, "saveAbility": "wisdom", "saveDc": 14, "halfOnSuccess": True}
+        saved = self.map_action(path, "save_attack_profile", ability, hit.json["revision"])
+        self.assertEqual(saved.status_code, 200, saved.json)
+        _, force, revision = attack_input("Kraftprobe")
+        with patch("vtt.rules.roll_die", return_value=10) as die:
+            used = self.map_action(path, "attack", force, revision)
+        die.assert_called_once_with(20)
+        self.assertEqual(used.status_code, 200, used.json)
+        self.assertEqual(used.json["attack"]["damage"]["total"], 2)
+        self.assertEqual(used.json["attack"]["savingThrow"]["roll"]["bonus"], 4)
+        self.assertNotIn("spellSlot", used.json["attack"])
+
     def test_play_actions_persist_resources_and_audit(self):
         player, joined = self.redeem(self.invite()["token"])
         csrf = joined.json["csrfToken"]
